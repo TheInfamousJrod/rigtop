@@ -166,7 +166,7 @@ class Sampler:
         gpu_pids = {p["pid"] for c in cards for p in (c.get("procs") or ())}
         if self._state.view.processes:
             mode = "all"
-        elif gpu_pids and (self._state.view.gpu_list or len(gpu_pids) <= 32):
+        elif gpu_pids and (self._state.view.gpu_list or self._state.gpu_proc_box is not None or len(gpu_pids) <= 32):
             mode = "pids"
         else:
             mode = "count"
@@ -204,7 +204,13 @@ def _scroll_active(state, delta, h, w):
     v = state.view
     if v.processes:
         v.proc_offset = max(0, v.proc_offset + delta)
+    elif v.charts:
+        v.chart_scroll = max(0, v.chart_scroll + delta)
     elif v.gpu_list:
+        v.gpu_proc_offset = max(0, v.gpu_proc_offset + delta)
+    elif state.gpu_cards_overflow:
+        v.gpu_scroll = max(0, v.gpu_scroll + delta)
+    elif state.gpu_proc_box is not None:
         v.gpu_proc_offset = max(0, v.gpu_proc_offset + delta)
     else:
         body_h = max(1, h - 7)
@@ -247,6 +253,8 @@ def handle_key(state, key, sampler, h, w):
         elif v.gpu_list:
             v.gpu_list = False
             v.query = ""
+        elif v.charts:
+            v.charts = False
         elif v.focus is not None:
             v.focus = None
             v.filter_focus = False
@@ -256,19 +264,24 @@ def handle_key(state, key, sampler, h, w):
         if not v.paused:
             sampler.trigger()
     elif key == "l":
+        v.charts = False
         idx = (LAYOUTS.index(v.layout) + 1) % len(LAYOUTS)
         v.layout = LAYOUTS[idx]
         v.gpu_scroll = 0
         state.set_toast(f"Layout: {LAYOUT_LABELS[v.layout]}")
-    elif key == "G":
+    elif key == "G" or (key == "g" and not v.processes):
         v.gpu_list = v.processes or not v.gpu_list
         v.processes = False
+        if v.gpu_list:
+            v.charts = False
+            v.gpu_proc_offset = 0
         v.query = ""
         if v.gpu_list:
             sampler.trigger()
     elif key in ("p", "\t"):
         v.processes = not v.processes
         if v.processes:
+            v.charts = False
             sampler.trigger()
     elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
         state.select_gpu(1 if key == curses.KEY_RIGHT else -1)
@@ -278,8 +291,20 @@ def handle_key(state, key, sampler, h, w):
         v.detail = not v.detail
         state.set_toast("Detail: ON" if v.detail else "Detail: OFF")
     elif key == "h":
+        v.charts = not v.charts
+        if v.charts:
+            v.processes = False
+            v.gpu_list = False
+            v.chart_scroll = 0
+            state.set_toast(f"Charts: {GRAPHS[v.graph][1]} (m: metric)")
+        else:
+            state.set_toast("Charts: OFF")
+    elif (key == "H") or (key == "m" and v.charts and not v.processes):
+        v.charts = True
+        v.processes = False
+        v.gpu_list = False
         v.graph = (v.graph + 1) % len(GRAPHS)
-        state.set_toast(f"Sparkline: {GRAPHS[v.graph][1]}")
+        state.set_toast(f"Chart metric: {GRAPHS[v.graph][1]}")
     elif key == "t":
         v.threads_ghz = not v.threads_ghz
     elif key == "e":
@@ -304,7 +329,7 @@ def handle_key(state, key, sampler, h, w):
             sampler.trigger()
         v.editing = True
         v.query = ""
-    elif key == "x" and (v.processes or v.gpu_list):
+    elif key == "x" and (v.processes or v.gpu_list or state.gpu_proc_box is not None):
         v.cmdline = not v.cmdline
         state.set_toast("Showing redacted cmdline" if v.cmdline else "Showing short labels")
     elif key == "r" and v.processes:
@@ -323,15 +348,17 @@ def handle_key(state, key, sampler, h, w):
     elif key in (curses.KEY_DOWN, "j"):
         _scroll_active(state, 1, h, w)
     elif key == curses.KEY_PPAGE:
-        page = v.proc_page if v.processes else (v.gpu_proc_page if v.gpu_list else v.gpu_page)
+        page = v.proc_page if v.processes else (v.chart_page if v.charts else (v.gpu_proc_page if v.gpu_list else v.gpu_page))
         _scroll_active(state, -max(1, page), h, w)
     elif key == curses.KEY_NPAGE:
-        page = v.proc_page if v.processes else (v.gpu_proc_page if v.gpu_list else v.gpu_page)
+        page = v.proc_page if v.processes else (v.chart_page if v.charts else (v.gpu_proc_page if v.gpu_list else v.gpu_page))
         _scroll_active(state, max(1, page), h, w)
     elif key == curses.KEY_HOME:
         if v.processes:
             v.proc_offset = 0
-        elif v.gpu_list:
+        elif v.charts:
+            v.chart_scroll = 0
+        elif v.gpu_list or (not state.gpu_cards_overflow and state.gpu_proc_box is not None):
             v.gpu_proc_offset = 0
         else:
             v.gpu_scroll = 0
@@ -342,10 +369,18 @@ def handle_key(state, key, sampler, h, w):
             _, mx, my, _, bstate = curses.getmouse()
         except curses.error:
             return True
+        pb = state.gpu_proc_box
+        over_procs = pb is not None and pb[0] <= my < pb[1] and pb[2] <= mx < pb[3]
         if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
-            _scroll_active(state, -3, h, w)
+            if over_procs:
+                v.gpu_proc_offset = max(0, v.gpu_proc_offset - 3)
+            else:
+                _scroll_active(state, -3, h, w)
         elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
-            _scroll_active(state, 3, h, w)
+            if over_procs:
+                v.gpu_proc_offset = max(0, v.gpu_proc_offset + 3)
+            else:
+                _scroll_active(state, 3, h, w)
         elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
             for y0, y1, x0, x1, cid in state.gpu_hitboxes:
                 if y0 <= my < y1 and x0 <= mx < x1:

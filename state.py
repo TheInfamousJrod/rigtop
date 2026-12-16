@@ -23,6 +23,7 @@ LAYOUT_LABELS = {
 GRAPHS = (
     ("gpu", "Load"),
     ("fill", "VRAM"),
+    ("mem", "MC%"),
     ("junction", "VRAM°"),
     ("core", "Core°"),
     ("watts", "Power"),
@@ -68,6 +69,9 @@ class View:
     cmdline: bool = False
     detail: bool = False
     threads_ghz: bool = False
+    charts: bool = False
+    chart_scroll: int = 0
+    chart_page: int = 1
     graph: int = 0
     paused: bool = False
     help: bool = False
@@ -84,6 +88,11 @@ class View:
             self.hide_peers = data["hide_peers"]
         if isinstance(data.get("cmdline"), bool):
             self.cmdline = data["cmdline"]
+        if isinstance(data.get("charts"), bool):
+            self.charts = data["charts"]
+        graph = data.get("graph")
+        if isinstance(graph, int) and 0 <= graph < len(GRAPHS):
+            self.graph = graph
         sort = data.get("sort")
         if sort in SORT:
             self.sort = sort
@@ -112,6 +121,8 @@ def save_config(view, expected_dimms=None):
         f"detail = {'true' if view.detail else 'false'}",
         f"hide_peers = {'true' if view.hide_peers else 'false'}",
         f"cmdline = {'true' if view.cmdline else 'false'}",
+        f"charts = {'true' if view.charts else 'false'}",
+        f"graph = {view.graph}",
         f'sort = "{view.sort}"',
         f"reverse = {'true' if view.reverse else 'false'}",
     ]
@@ -154,6 +165,8 @@ class State:
         self.toast_text = ""
         self.toast_until = 0.0
         self.gpu_hitboxes = []  # list of (y0, y1, x0, x1, card_id)
+        self.gpu_proc_box = None  # (y0, y1, x0, x1) when persistent compact GPU process box is visible
+        self.gpu_cards_overflow = False
 
     def set_toast(self, text, duration=2.2):
         self.toast_text = text

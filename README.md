@@ -4,7 +4,7 @@ A single-screen, read-only Linux terminal monitor for multi-GPU NVIDIA workstati
 
 ![RigTop default 1-GPU-per-row view (simulated 9-GPU load, 115x40)](assets/rigtop-default.png)
 
-*Simulated 9-GPU workload at `115x40` showing `GPU 0` focused, its NVLink partner (`GPU 5`, `NV4↔0`) highlighted in cyan, tinted `CORE` / `VRAM` temperature pills (including the red critical pill at `>= 92°C`), `PWR` and `THM` throttle badges, the 3-segment system RAM bar (`Used` / `Cache` / `Free`), ECC `CE/UE` counters, and the 8-metric outlier strip at the bottom.*
+*Simulated 9-GPU workload at `115x40` showing `GPU 0` focused (at `100%` power, amber), its NVLink partner (`GPU 5`, `NV4↔0`, at `101%` power, red) highlighted in cyan, tinted `CORE` / `VRAM` temperature pills (including the red critical pill at `>= 92°C`), `PWR` and `THM` throttle badges, centered `■` legend swatches above the 3-segment system RAM bar, `GB` capacity formatting with a single space, ECC `CE/UE` counters, and the numeric 8-metric outlier strip at the bottom.*
 
 ---
 
@@ -69,15 +69,27 @@ rigtop --once --width 115 --height 40   # print a single plain-text snapshot and
 
 ## More Views
 
-### Tall / Wide Terminal (`150x52`)
+### Vertical Monitor Layout (`108x105`)
 
-As the terminal gets taller, `auto` expands each GPU from 1 row up to 2, 3, 4, or 6 rows per card with a blank line between GPUs, and switches the bottom 8-metric strip from inline sparklines to multi-row 2x4 Braille charts when extra rows remain. At `>= 150` columns, each CPU thread cell shows utilization and GHz side by side.
+On tall terminals (or single-GPU hosts), `auto` switches to 7-row rounded cards with `GPU`, `VRAM`, and `PWR` as the only lanes on the left, rendered with full-height `█▌` block bars separated by a blank row and matching block bars under `CORE` and `VRAM`. `UUID` sits in the top border, and the middle pane stays tightened to `21` columns (`Clk`, `Fan` with `0 rpm` preserved, `RX/TX`, `MC`, `Enc/Dec`) so the bars take the extra horizontal width. Below the CPU grid, `RIG AVERAGES & OUTLIERS` packs into 2 columns with progressive ruled sections (totals, thermal spread, session peaks, and rig status) next to a persistent `GPU PROCESSES` box that stretches flush to the footer.
+
+![RigTop tall vertical monitor layout (simulated load, 108x105)](assets/rigtop-portrait.png)
+
+### Per-GPU History Chart Grid (`h` / `m`)
+
+Per-GPU sparklines stay off by default so idle cards do not fill the screen with flat dotted lines. Press `h` to open a responsive 3x3 (or 2x2 / 1-column) `GPU HISTORY` chart grid with 12-32 vertical Braille levels, Y-axis ticks, midpoint and warning guide lines, `lo / avg / hi` stats, and window span. Press `m` (or `H`) to cycle through 9 metrics (`Load`, `VRAM`, `MC%`, `VRAM°`, `Core°`, `Power`, `Core MHz`, `Mem MHz`, and `Fan`). Cards without a sensor (such as the RTX 3060 on `VRAM°`) show `no sensor`. On shorter windows, scroll the grid with `Up`/`Down` or the mouse wheel.
+
+![RigTop per-GPU history chart grid (simulated load, 112x83)](assets/rigtop-charts.png)
+
+### Wide Terminal (`150x52`)
+
+As the terminal gets taller, `auto` expands each GPU from 1 row up to 2, 3, 4, or 7 rows per card. At `>= 150` columns, each CPU thread cell shows utilization and GHz side by side, and `Fan` RPM (including `0rpm`) is shown whenever it fits the card ID column.
 
 ![RigTop wide 3-row-per-GPU layout (simulated load, 150x52)](assets/rigtop-wide.png)
 
-### GPU Process Dock (`Shift+G`)
+### Expanded GPU Process Dock (`g` / `Shift+G`)
 
-Press `Shift+G` for an `nvidia-smi`-style GPU process dock at the bottom while keeping all GPU rows and the 8-metric outlier strip on screen. RigTop reads `/proc/<pid>/cmdline` instead of the 15-character `/proc/<pid>/stat` process name, so workers like `VLLM::Worker_TP0_EP0` and `llama-server (Qwen3.5-9B)` stay distinguishable, and flags secret-bearing arguments with `[redacted]`. Low-VRAM idle NVLink/P2P partner mappings (such as 256 MiB peer contexts from tensor-parallel `vLLM`) are sorted below primary allocations, dimmed, and tagged `[peer]`.
+Press `g` (or `Shift+G`) to open or expand the full-width, `nvidia-smi`-style GPU process dock at the bottom while keeping all GPU rows and the 8-metric outlier strip on screen. RigTop reads `/proc/<pid>/cmdline` instead of the 15-character `/proc/<pid>/stat` process name, so workers like `VLLM::Worker_TP0_EP0` and `llama-server (Qwen3.5-9B)` stay distinguishable, and flags secret-bearing arguments with `[redacted]`. Low-VRAM idle NVLink/P2P partner mappings (such as 256 MB peer contexts from tensor-parallel `vLLM`) are sorted below primary allocations, dimmed, and tagged `[peer]`.
 
 ![RigTop with GPU process dock open (simulated load, 115x40)](assets/rigtop-gpu-procs.png)
 
@@ -85,13 +97,14 @@ Press `Shift+G` for an `nvidia-smi`-style GPU process dock at the bottom while k
 
 ## Key Features
 
-- **One GPU per row by default (`l` cycles layouts):** `auto` keeps every GPU on its own full-width row with a blank line between cards and a status-colored vertical left stripe (`┃`), scaling card height (`1`, `2`, `3`, `4`, or `6` rows) and column width smoothly down to `60x12`. Press `l` to cycle through `Auto (Rows)`, `Expanded` (scrollable 6-row boxed cards), `Compact` (table), `3x3 Grid`, and `2-Col Cards` (with a `RIG TOTALS` card in the spare slot on odd GPU counts).
-- **Prominent Core and VRAM temperatures:** Dedicated right-hand thermal zone on every GPU row with tinted, high-contrast `CORE` and `VRAM` pills, matching Core and VRAM bars, hotspot (`H` / `Hot`), and session peak (`p` / `Peak`).
-- **NVLink peer pairing:** Calls `nvmlDeviceGetNvLinkRemotePciInfo_v2` at startup and matches each active link to its peer GPU index (`NV4↔5`, `NV4↔6`, etc., `NV4-5` in `--ascii` mode, `NVx↔SW` for NVSwitch). Focusing any GPU highlights its partner badge and left stripe in cyan.
-- **NVML throttle badges:** Reads `nvmlDeviceGetCurrentClocksEventReasons` (with fallback to `nvmlDeviceGetCurrentClocksThrottleReasons`) and displays `PWR`, `THM`, `HWS`, `HWT`, or `HWP` badges when a GPU is actively throttled, ignoring idle, application-clock, and display bits.
-- **System RAM, ECC, and DIMMs:** Fixed-height 3-box header (never jumps when opening processes) with a 3-segment stacked bar (`Used` / `Cache & reclaimable` / `Free`), world-readable EDAC `ECC CE/UE` badge (`/sys/devices/system/edac/mc/mc*`), dedicated `SWAP` gauge, and `jc42` / `spd5118` DIMM temperature display supporting 0 to 8+ sensors. Retries transient SMBus reads once (`15 ms`) and holds the previous value for up to 2 ticks with a `~` marker during BMC bus contention.
+- **One GPU per row by default (`l` cycles layouts):** `auto` keeps every GPU on its own full-width row with a status-colored vertical left stripe (`┃`), scaling card height (`1`, `2`, `3`, `4`, or `7` rows) and column width smoothly down to `60x12`. On tall terminals and in `Expanded` mode, 7-row rounded cards use spaced full-height `█▌` block bars strictly for `GPU`, `VRAM`, and `PWR`, move `UUID` into the top border, tighten the middle telemetry pane to `21` columns (`Clk`, `Fan` keeping `0 rpm`, `RX/TX`, `MC`, `Enc/Dec`), and avoid duplicate `NVLink` text. Press `l` to cycle through `Auto (Rows)`, `Expanded`, `Compact` (table), `3x3 Grid`, and `2-Col Cards` (with a `RIG TOTALS` card in the spare slot on odd GPU counts).
+- **Prominent Core and VRAM temperatures:** Dedicated right-hand thermal zone on every GPU row with tinted, high-contrast `CORE` and `VRAM` pills, matching Core and VRAM bars (block bars in 7-row cards), hotspot (`H` / `Hot`), and session peak (`p` / `Peak`).
+- **NVLink peer pairing:** Calls `nvmlDeviceGetNvLinkRemotePciInfo_v2` at startup and matches each active link to its peer GPU index (`NV4↔5`, `NV4↔6`, etc., `NV4-5` in `--ascii` mode, `NVx↔SW` for NVSwitch). Focusing any GPU highlights its partner badge and border/stripe in cyan.
+- **NVML throttle badges & power coloring:** Reads `nvmlDeviceGetCurrentClocksEventReasons` (with fallback to `nvmlDeviceGetCurrentClocksThrottleReasons`) and displays `PWR`, `THM`, `HWS`, `HWT`, or `HWP` badges when a GPU is actively throttled, ignoring idle, application-clock, and display bits. GPU power bars and readouts turn amber at `94-100%` of cap and red only when strictly above `100%`.
+- **System RAM, ECC, and DIMMs:** Fixed-height 3-box header (never jumps when opening processes) with centered `■` legend swatches separated cleanly from the 3-segment stacked bar (`Used` / `Cache & reclaimable` / `Free`), consistent `GB` formatting with a single space (`1024^3` binary base across RAM, swap, and VRAM), world-readable EDAC `ECC CE/UE` badge (`/sys/devices/system/edac/mc/mc*`), dedicated `SWAP` gauge, and `jc42` / `spd5118` DIMM temperature display supporting 0 to 8+ sensors. Retries transient SMBus reads once (`15 ms`) and holds the previous value for up to 2 ticks with a `~` marker during BMC bus contention.
 - **CPU telemetry:** Single `/proc/stat` snapshot per interval via `psutil.cpu_times(percpu=True)` giving per-thread load, aggregate `usr` / `sys` / `iow` breakdown, average/peak GHz, `1m / 5m / 15m` load averages, uptime, and `k10temp` / `zenpower` / `coretemp` primary plus hottest CCD temperature (for example, showing `Tccd5` whenever a die is hotter than `Tctl`).
-- **8-metric outlier & averages band:** Always displays `GPU avg`, `VRAM used`, `CPU load`, auto-zoomed `RAM used`, `Core max` (with hottest `#GPU`), `VRAM max` (with hottest `#GPU`), `CPU temp` (with hottest CCD tag), and `Power / cap` in a 2x4 grid with inline Braille sparklines or multi-row line charts.
+- **Rig averages, outliers & persistent GPU processes:** Shows `GPU avg`, `VRAM used`, `CPU load`, `RAM used`, `Core max` (`#GPU`), `VRAM max` (`#GPU`), `CPU temp` (CCD tag), and `Power / cap` as clean numbers without inline dotted sparklines. On compact windows it folds into a 4x2 strip; on `>= 96`-column windows with 6+ rows remaining at the bottom, it switches to a 2-column box on the left (progressively adding `VRAM use`/`free`, `Hot max`/`Fan max`, `Core`/`VRAM` averages and `span`, `MC avg`/`max`, `Peak Core`/`VRAM`/`pwr`, `Pwr head`, `Throttled`, `Fans 0 rpm`, aggregate `PCIe RX`/`TX`, `Uptime`, and `GPUs busy` with zero blank padding) paired beside a persistent `GPU PROCESSES` list extending flush to the footer.
+- **On-demand per-GPU history chart grid (`h` / `m`):** Off by default. Toggling `h` opens a responsive square-ish chart grid across all GPUs with Y-axis ticks, warning guides (`84°` VRAM, `70°` core, `90%` VRAM, `95%` power), 12-32 vertical Braille levels, `lo / avg / hi` stats, raw live `W` / `MHz` values, and 9 metrics (`Load`, `VRAM`, `MC%`, `VRAM°`, `Core°`, `Power`, `Core MHz`, `Mem MHz`, `Fan`).
 - **Non-blocking UI & lazy `/proc` scanning:** A daemon thread handles concurrent NVML/NvAPI/host polling so scrolling, filtering, and resizing stay responsive with no sampling stall. Only active GPU PIDs are read from `/proc` while on the main dashboard; full `/proc` scans run only when the full process table (`p`) is open. Per-process utilization tracks NVML's own microsecond timestamp so idle GPU processes report `0%` instead of blanks or dashes, reserving dashes strictly for NVML query failures.
 
 ---
@@ -103,24 +116,25 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | Key | Action |
 | --- | --- |
 | `l` | Cycle GPU layout (`Auto`, `Expanded`, `Compact`, `3x3 Grid`, `2-Col`) |
-| `G` (`Shift+G`) | Toggle bottom GPU process dock |
+| `h` | Toggle scrollable per-GPU history chart grid (off by default) |
+| `m` / `H` | Cycle history chart metric (`Load`, `VRAM`, `MC%`, `VRAM°`, `Core°`, `Power`, `Core MHz`, `Mem MHz`, `Fan`) |
+| `g` / `G` (`Shift+G`) | Toggle or expand bottom GPU process dock (`g` sorts by GPU/card inside `p`) |
 | `p` or `Tab` | Toggle full system process table |
-| `Left` / `Right` | Focus previous / next GPU (highlights card and NVLink partner) |
+| `Left` / `Right` | Focus previous / next GPU (highlights card, chart tile, and NVLink partner) |
 | `0`-`9` | Quick-focus GPU by index (press again to return to all) |
-| Mouse click / wheel | Click any GPU row/card to focus; scroll active list or GPU rows |
+| Mouse click / wheel | Click any GPU row, card, or chart tile to focus; scroll active list, chart grid, persistent GPU processes box, or GPU rows |
 | `i` | Toggle extended GPU detail (`RX/TX`, `Enc/Dec`, PCI bus, UUID, sensor source) |
-| `h` | Cycle inline GPU sparkline metric |
 | `t` | Toggle GHz readout inside narrow CPU thread cells |
-| `e` / `f` | Hide or show `[peer]` rows / filter GPU dock to focused GPU |
+| `e` / `f` | Hide or show `[peer]` rows / filter GPU processes to focused GPU |
 | `Space` | Pause or resume live telemetry updates |
 | `R` (`Shift+R`) | Reset session peak VRAM temperature and power |
-| `S` (`Shift+S`) | Save current preferences to `~/.config/rigtop/config.toml` |
+| `S` (`Shift+S`) | Save current preferences (including chart toggle and metric) to `~/.config/rigtop/config.toml` |
 | `a` `c` `m` `v` `g` `P` | Sort process table (Auto, CPU, RAM, VRAM, GPU/card, PID ascending) |
 | `r` | Reverse active process sort direction |
 | `x` | Toggle full redacted `/proc/<pid>/cmdline` in process views |
 | `/` | Filter processes by name, command line, user, or PID |
-| `Up`/`Dn`, `PgUp`/`PgDn`, `Home`/`End` | Scroll active list or overflowing GPU rows |
-| `Esc` | Step back one layer (edit -> help -> processes -> dock -> focus) |
+| `Up`/`Dn`, `PgUp`/`PgDn`, `Home`/`End` | Scroll active list, chart grid, persistent GPU processes box (when all GPUs fit), or overflowing GPU rows |
+| `Esc` | Step back one layer (edit -> help -> processes -> dock -> charts -> focus) |
 | `q` | Quit |
 
 ---
@@ -144,11 +158,11 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | `gpu.py` | Read-only `ctypes` NVML collector (concurrent per-GPU polling, throttle flags, NVLink peer PCI mapping, process utilization) |
 | `thermals.py` | Optional read-only `libnvidia-api.so.1` primary memory and hotspot thermal channel reader |
 | `host.py` | Linux CPU (`cpu_times` single-read breakdown), CCD temps, RAM/swap, EDAC ECC, `jc42`/`spd5118` retry/stale cache, and redacted `/proc` scanner |
-| `widgets.py` | Pure rendering primitives (Unicode/ASCII glyph sets, centerline meters, stacked bars, Bresenham Braille traces, boxes, thermal tones) |
+| `widgets.py` | Pure rendering primitives (Unicode/ASCII glyph sets, centerline and `block_meter` bars, legend swatches, stacked bars, Bresenham Braille traces, boxes with optional bottom labels, thermal tones) |
 | `state.py` | View state, 300-sample ring buffers, session peaks, transient toasts, and TOML config persistence |
-| `gpu_view.py` | GPU renderers (1-GPU-per-row auto-scaling bands, 6-row expanded cards, compact table, optional `grid3`/`grid2`, thermal pill block) |
-| `layout.py` | Top-level responsive frame composer (banner, RAM/swap/DIMM band, CPU grid, 8-metric outlier band, GPU dock, process table, help modal) |
-| `tests/test_rigtop.py` | Unit tests covering `cmdline` redaction, peer tagging, NVML helpers, widgets, NVLink labels, config round-trip, and a 2,200+ frame resize matrix |
+| `gpu_view.py` | GPU renderers (1-GPU-per-row auto-scaling bands, 7-row boxed cards, compact table, optional `grid3`/`grid2`, thermal pill block, scrollable per-GPU history chart grid) |
+| `layout.py` | Top-level responsive frame composer (banner, RAM/swap/DIMM band, CPU grid, adaptive 2-column summary box, persistent and expanded GPU process docks, process table, help modal) |
+| `tests/test_rigtop.py` | Unit tests covering `cmdline` redaction, peer tagging, NVML helpers, widgets, `GB` formatting, `> 100%` power threshold, NVLink labels, chart grid, config round-trip, and a 3,200+ frame resize matrix |
 
 ---
 

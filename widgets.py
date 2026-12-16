@@ -22,9 +22,13 @@ class Glyphs:
     bar_half: str
     bar_track: str
     bar_none: str
+    block_half: str
     seg_used: str
     seg_cache: str
     seg_free: str
+    swatch_used: str
+    swatch_cache: str
+    swatch_free: str
     missing: str
     ellipsis: str
     times: str
@@ -37,24 +41,31 @@ class Glyphs:
     guide: str
     accent: str
     link: str
+    ml: str
+    mr: str
+    cross: str
 
 
 UNICODE = Glyphs(
     tl="╭", tr="╮", bl="╰", br="╯", h="─", v="│", tm="┬", bm="┴",
     bar_full="━", bar_half="╸", bar_track="─", bar_none="┄",
+    block_half="▌",
     seg_used="█", seg_cache="▓", seg_free="░",
+    swatch_used="■", swatch_cache="■", swatch_free="■",
     missing="\u2014", ellipsis="…", times="×", deg="°", dot="·",
     pointer="▸", up="▲", down="▼", braille=True, guide="┈",
-    accent="┃", link="↔",
+    accent="┃", link="↔", ml="├", mr="┤", cross="┼",
 )
 
 ASCII = Glyphs(
     tl="+", tr="+", bl="+", br="+", h="-", v="|", tm="+", bm="+",
     bar_full="=", bar_half="-", bar_track=".", bar_none="-",
+    block_half="=",
     seg_used="#", seg_cache="+", seg_free=".",
+    swatch_used="#", swatch_cache="+", swatch_free=".",
     missing="-", ellipsis="~", times="x", deg="", dot=".",
     pointer=">", up="^", down="v", braille=False, guide=".",
-    accent="|", link="-",
+    accent="|", link="-", ml="+", mr="+", cross="+",
 )
 
 
@@ -109,10 +120,11 @@ def size(value, glyphs=UNICODE):
     if value is None:
         return glyphs.missing
     if value >= GIB:
-        return f"{value / GIB:.2f}G"
+        gv = value / GIB
+        return f"{gv:.1f} GB" if gv >= 100 else f"{gv:.2f} GB"
     if value and value < MIB:
-        return f"{value / 1024:.0f}K"
-    return f"{value / MIB:.0f}M"
+        return f"{value / 1024:.0f} KB"
+    return f"{value / MIB:.0f} MB"
 
 
 def rate(kib_per_s, glyphs=UNICODE):
@@ -120,7 +132,7 @@ def rate(kib_per_s, glyphs=UNICODE):
         return glyphs.missing
     mib = kib_per_s / 1024.0
     if mib >= 1000:
-        return f"{mib / 1024:.1f}G"
+        return f"{mib / 1024:.1f} GB"
     if mib >= 100:
         return f"{mib:.0f}"
     return f"{mib:.1f}"
@@ -197,10 +209,10 @@ def temp_pill(deg, kind="core"):
     return "tpill_" + temp_tone(deg, kind)
 
 
-def pressure_tone(percent, base="blue", warn=85, crit=96):
+def pressure_tone(percent, base="blue", warn=85, crit=96, strict_crit=False):
     if percent is None:
         return "dim"
-    if percent >= crit:
+    if (percent > crit) if strict_crit else (percent >= crit):
         return "crit"
     if percent >= warn:
         return "amber"
@@ -220,6 +232,27 @@ def meter(percent, width, color, glyphs=UNICODE):
     full, half = divmod(min(width * 2, units), 2)
     fill = glyphs.bar_full * full + (glyphs.bar_half if half else "")
     rest = glyphs.bar_track * max(0, width - len(fill))
+    out = []
+    if fill:
+        out.append((fill, color))
+    if rest:
+        out.append((rest, "track"))
+    return out
+
+
+def block_meter(percent, width, color, glyphs=UNICODE):
+    """Chunky full-height block meter with half-cell horizontal precision."""
+    if width <= 0:
+        return []
+    if percent is None:
+        return [(glyphs.bar_none * width, "track")]
+    clamped = min(100.0, max(0.0, float(percent)))
+    units = round(clamped * width * 2 / 100.0)
+    if clamped > 0 and units == 0:
+        units = 1
+    full, half = divmod(min(width * 2, units), 2)
+    fill = glyphs.seg_used * full + (glyphs.block_half if half else "")
+    rest = glyphs.seg_free * max(0, width - len(fill))
     out = []
     if fill:
         out.append((fill, color))
@@ -393,19 +426,36 @@ def box_top(left_spans, right_spans, width, border_tone="border", glyphs=UNICODE
     return fit(spans, width, border_tone)
 
 
-def box_bottom(width, border_tone="border", glyphs=UNICODE):
+def box_bottom(width, border_tone="border", glyphs=UNICODE, left_spans=None, right_spans=None):
     if width < 2:
         return [(glyphs.h * width, border_tone)]
-    return [(glyphs.bl + glyphs.h * (width - 2) + glyphs.br, border_tone)]
+    if not left_spans and not right_spans:
+        return [(glyphs.bl + glyphs.h * (width - 2) + glyphs.br, border_tone)]
+    inner = width - 2
+    ls = left_spans or []
+    rs = right_spans or []
+    l_len = len(plain(ls))
+    r_len = len(plain(rs))
+    if l_len + r_len + 2 > inner:
+        rs = []
+        r_len = 0
+    if l_len > inner - 1:
+        ls = fit(ls, max(0, inner - 1), border_tone)
+        l_len = len(plain(ls))
+    lead = glyphs.h if l_len else ""
+    fill = max(0, inner - len(lead) - l_len - r_len)
+    spans = [(glyphs.bl + lead, border_tone)] + ls + [(glyphs.h * fill, border_tone)] + rs + [(glyphs.br, border_tone)]
+    return fit(spans, width, border_tone)
 
 
-def box(left_spans, right_spans, body_lines, width, border_tone="border", glyphs=UNICODE):
+def box(left_spans, right_spans, body_lines, width, border_tone="border", glyphs=UNICODE,
+        bottom_left=None, bottom_right=None):
     """Wrap body_lines in a rounded/ASCII box of exact width."""
     inner = max(0, width - 2)
     out = [box_top(left_spans, right_spans, width, border_tone, glyphs)]
     for body in body_lines:
         out.append([(glyphs.v, border_tone)] + fit(body, inner) + [(glyphs.v, border_tone)])
-    out.append(box_bottom(width, border_tone, glyphs))
+    out.append(box_bottom(width, border_tone, glyphs, bottom_left, bottom_right))
     return out
 
 

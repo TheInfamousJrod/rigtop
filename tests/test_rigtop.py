@@ -211,13 +211,15 @@ class TestWidgetsAndTones(unittest.TestCase):
 
 class TestLayoutAndState(unittest.TestCase):
     def test_responsive_matrix_all_modes(self):
-        sizes = [(60, 12), (64, 24), (76, 24), (80, 24), (96, 30), (108, 36), (115, 40), (120, 44), (150, 44), (150, 52), (160, 62), (180, 72)]
+        sizes = [(60, 12), (64, 24), (76, 24), (80, 24), (96, 30), (108, 36), (108, 96), (108, 105), (108, 120), (112, 83), (115, 40), (120, 44), (150, 44), (150, 52), (160, 62), (180, 72)]
         modes = [
             {},
             {"layout": "stack"},
             {"layout": "table"},
             {"layout": "grid3"},
             {"layout": "grid2"},
+            {"charts": True},
+            {"charts": True, "graph": 3},
             {"gpu_list": True},
             {"gpu_list": True, "hide_peers": True},
             {"processes": True, "sort": "a"},
@@ -278,9 +280,74 @@ class TestLayoutAndState(unittest.TestCase):
 
     def test_ascii_mode_zero_unicode_box_or_braille(self):
         s = build_state()
-        frame = layout.render(s, 115, 40, glyphs=w.ASCII)
-        joined = "\n".join(w.plain(ln) for ln in frame)
-        self.assertTrue(all(ord(ch) < 128 or ch == "\n" for ch in joined))
+        for w_c, h_c, charts in ((115, 40, False), (112, 83, False), (112, 83, True)):
+            s.view = st.View(charts=charts, graph=3)
+            frame = layout.render(s, w_c, h_c, glyphs=w.ASCII)
+            joined = "\n".join(w.plain(ln) for ln in frame)
+            self.assertTrue(all(ord(ch) < 128 or ch == "\n" for ch in joined), f"{w_c}x{h_c} charts={charts}")
+
+    def test_stack_card_clean_layout_and_zero_rpm_kept(self):
+        s = build_state()
+        s.cards[0]["fan"] = 0
+        s.cards[0]["fan_rpm"] = 0
+        self.assertFalse(s.view.charts)
+        txt = "\n".join(w.plain(ln) for ln in layout.render(s, 112, 83))
+        self.assertIn("UUID 00000000", txt)
+        self.assertNotIn("NVLink ", txt)
+        self.assertNotIn("Load:", txt)
+        self.assertIn("Fan 0% (0 rpm)", txt)
+        self.assertIn("Enc/Dec", txt)
+        self.assertIn("MC  ", txt)
+
+    def test_history_chart_grid_and_missing_sensor(self):
+        s = build_state()
+        s.view.charts = True
+        s.view.graph = 3  # VRAM temp
+        s.view.focus = s.cards[0]["id"]
+        txt = "\n".join(w.plain(ln) for ln in layout.render(s, 112, 83))
+        self.assertIn("GPU HISTORY", txt)
+        self.assertIn("VRAM°", txt)
+        self.assertIn("no sensor", txt)  # RTX 3060 has no junction sensor
+        # Compact window scrolls with indicator
+        small = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
+        self.assertIn("GPU HISTORY", small)
+        self.assertIn("/9", small)
+
+    def test_power_tone_red_only_strictly_over_100(self):
+        self.assertEqual(w.pressure_tone(93.9, "mint", 94, 100, strict_crit=True), "mint")
+        self.assertEqual(w.pressure_tone(94.0, "mint", 94, 100, strict_crit=True), "amber")
+        self.assertEqual(w.pressure_tone(99.5, "mint", 94, 100, strict_crit=True), "amber")
+        self.assertEqual(w.pressure_tone(100.0, "mint", 94, 100, strict_crit=True), "amber")
+        self.assertEqual(w.pressure_tone(100.1, "mint", 94, 100, strict_crit=True), "crit")
+
+    def test_gb_units_swatch_and_persistent_gpu_procs(self):
+        s = build_state()
+        for wc, hc in ((108, 96), (112, 83), (115, 40), (80, 24)):
+            frame = layout.render(s, wc, hc)
+            txt = "\n".join(w.plain(ln) for ln in frame)
+            self.assertNotIn("GiB", txt, f"{wc}x{hc}")
+            self.assertRegex(txt, r"\d GB\b", f"{wc}x{hc}")
+            # No Braille sparklines in bottom summary band when charts are off.
+            bottom = "\n".join(w.plain(ln) for ln in frame[hc - 9:hc - 1])
+            self.assertFalse(any(0x2800 <= ord(ch) <= 0x28FF for ch in bottom), f"braille in bottom {wc}x{hc}")
+        tall = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 96))
+        self.assertIn("■ Used", tall)
+        self.assertIn("■ Cache", tall)
+        self.assertIn("■ Avail", tall)
+        self.assertIn("21.2/24 GB", tall)
+        self.assertIn("RIG AVERAGES & OUTLIERS", tall)
+        self.assertIn("GPU PROCESSES (5)", tall)
+        self.assertIn("g: expand", tall)
+        self.assertIsNotNone(s.gpu_proc_box)
+        # Tall vertical monitor fills GPU PROCESSES down to footer and shows extra rig stats (no empty bloat).
+        vtall_frame = layout.render(s, 108, 105)
+        self.assertEqual(s.gpu_proc_box[1], 104)  # flush with footer row 104
+        vtall = "\n".join(w.plain(ln) for ln in vtall_frame)
+        for lbl in ("VRAM use", "VRAM free", "Hot max", "Peak VRAM", "Peak pwr", "Throttled", "Fans 0 rpm"):
+            self.assertIn(lbl, vtall, lbl)
+        # Pure ASCII check on tall vertical monitor with section dividers.
+        vtall_ascii = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 105, glyphs=w.ASCII))
+        self.assertTrue(all(ord(ch) < 128 or ch == "\n" for ch in vtall_ascii))
 
     def test_focused_charts_preserve_rig_outliers(self):
         s = build_state()

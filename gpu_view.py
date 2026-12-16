@@ -5,6 +5,7 @@ from math import ceil
 from state import GRAPHS, LAYOUT_LABELS
 from widgets import (
     GIB,
+    block_meter,
     box,
     clip_text,
     fit,
@@ -179,6 +180,9 @@ def _thermal_block(card, pk_j, inner_w, row_count, g):
     s_cell = f"Slow {slow}{g.deg}" if slow is not None else ""
     src_cell = f"Src {card.get('source') or 'n/a'}"
     r4 = fit([(s_cell.ljust(cw), "dim"), (" " * gap, "plain"), (src_cell.ljust(jw), "gold" if card.get("source") else "dim")], inner_w)
+    if row_count >= 5:
+        r2_thick = fit(block_meter(c_pct, cw, c_tone, g) + [(" " * gap, "plain")] + block_meter(j_pct, jw, j_tone, g), inner_w)
+        return [r1, r2_thick, [], r3, r4]
     return [r1, r2, r3, r4]
 
 
@@ -202,7 +206,12 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
     pstate = f"P{card['pstate']}" if card.get("pstate") is not None else g.missing
     tb = _throttle_badge(card)
     fan_s = f"F:{number(card.get('fan'), 0, '%', g)}"
-    rpm_s = f" ({card['fan_rpm']}rpm)" if card.get("fan_rpm") is not None and card["fan_rpm"] > 0 and id_w >= 23 else ""
+    rpm_val = card.get("fan_rpm")
+    rpm_s = ""
+    if rpm_val is not None:
+        cand_rpm = f" ({rpm_val}rpm)"
+        if len(f"  Fan {number(card.get('fan'), 0, '%', g)}{cand_rpm}") < id_w:
+            rpm_s = cand_rpm
     bus = card.get("bus") or g.missing
     src = card.get("source") or "n/a"
     detail = state.view.detail
@@ -214,7 +223,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
     watts = card.get("watts")
     limit = card.get("limit")
     w_pct = 100.0 * watts / limit if watts is not None and limit else None
-    p_tone = pressure_tone(w_pct, "mint", 94, 99)
+    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
     m_tone = pressure_tone(fill_p, "blue", 90, 98)
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)}"
     link = f"{card['gen']}{g.times}{card['width']}" if card.get("gen") and card.get("width") else g.missing
@@ -237,7 +246,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
             left_rows.append(r2_id)
 
         # Middle row 1: side-by-side GPU + VRAM bars aligned to fixed columns across all GPUs.
-        mem_gib = f"{used_s}/{tot_s}G".rjust(9)
+        mem_gib = f"{used_s}/{tot_s} GB".rjust(11)
         gap_m = "   " if mid_w >= 58 else "  "
         fixed_r1 = 4 + 5 + len(gap_m) + 5 + 5 + 1 + len(mem_gib)
         avail_bars = max(4, mid_w - fixed_r1)
@@ -282,26 +291,16 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         if row_h >= 4:
             left_rows.append(row((f"  {bus}", "dim")))
 
-        spark_w = min(16, max(10, mid_w // 5)) if (mid_w >= 58 and len(state.history[(card["id"], "gpu")]) > 1) else 0
-        metric, mlabel = GRAPHS[state.view.graph]
-        ceil_v = 120 if metric in ("junction", "core") else 100
-        sp_tone = "blue" if metric == "fill" else ("gold" if metric in ("junction", "core") else "mint")
-
-        sfx_w = 16
-        bar_w = max(8, mid_w - 5 - sfx_w - (spark_w + 3 if spark_w else 0))
+        sfx_w = 18
+        bar_w = max(8, mid_w - 5 - sfx_w)
         g_sfx = f" {number(gpu_p, 0, '%', g):>4}"
-        m_sfx = f" {number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s}G"
+        m_sfx = f" {number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s} GB"
         p_sfx = f" {number(w_pct, 0, '%', g):>4}  {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W"
 
         mr1 = row(("GPU  ", "mint")) + meter(gpu_p, bar_w, "mint", g) + row((g_sfx.ljust(sfx_w), "mint"))
-        if spark_w:
-            sp = multi_trace([(state.history[(card["id"], metric)], sp_tone)], spark_w, 1, ceiling=ceil_v, glyphs=g)[0]
-            mr1 += row(("   ", "plain")) + sp
         mid_rows.append(mr1)
 
         mr2 = row(("VRAM ", m_tone)) + meter(fill_p, bar_w, m_tone, g) + row((m_sfx.ljust(sfx_w), m_tone))
-        if spark_w:
-            mr2 += row((f"   {mlabel[:spark_w]}", "dim"))
         mid_rows.append(mr2)
 
         meta = row((f"{clk:>10} MHz", "plain"), (f"   MC {mc_s:>4}", "dim"), (f"   PCIe {link:<4}", "dim"),
@@ -335,7 +334,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
 
 
 def _gpu_card_stack(state, card, width, card_h, focused_card, g):
-    """Full-width 6-row rounded boxed nvtop-style card (Expanded mode or 1-GPU host)."""
+    """Full-width 6/7-row rounded boxed nvtop-style card (Expanded mode or tall/1-GPU host)."""
     inner = max(48, width - 2)
     inner_h = max(3, card_h - 2)
     focused = focused_card is not None and focused_card["id"] == card["id"]
@@ -345,15 +344,28 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     model = short_gpu_name(card["name"], compact=False)
     bus = card.get("bus") or g.missing
     link = f"PCIe {card['gen']}{g.times}{card['width']}" if card.get("gen") and card.get("width") else "PCIe " + g.missing
-    title_l = row((f"{ptr}GPU {card['index']} {g.dot} {model} ", "aqua_bold" if focused else "bold"),
-                  (f" {bus}  {link} ", "dim"))
+    uid = (card.get("uuid") or g.missing).removeprefix("GPU-")[:8]
     title_r = _card_badges(card, focused_card, g)
+    r_len = len(plain(title_r))
+    base_l = row((f"{ptr}GPU {card['index']} {g.dot} {model} ", "aqua_bold" if focused else "bold"))
+    title_l = base_l
+    for meta_txt in (f" {bus}  {link}  UUID {uid} ", f" {bus}  {link} ", f" {bus} "):
+        cand = base_l + row((meta_txt, "dim"))
+        if len(plain(cand)) + r_len + 4 <= inner:
+            title_l = cand
+            break
 
     therm_w = _thermal_zone_width(inner)
     rem = inner - therm_w - 3
-    if rem >= 74:
-        left_w = max(36, int(rem * 0.51))
-        mid_w = rem - left_w - 3
+    if inner_h >= 5:
+        want_mid = 21 if rem >= 72 else 20
+        min_rem = want_mid + 39
+    else:
+        want_mid = 23 if rem >= 70 else 21
+        min_rem = want_mid + 39
+    if rem >= min_rem:
+        mid_w = want_mid
+        left_w = rem - mid_w - 3
     else:
         left_w = rem
         mid_w = 0
@@ -364,41 +376,60 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     limit = card.get("limit")
     w_pct = 100.0 * watts / limit if watts is not None and limit else None
     m_tone = pressure_tone(fill_p, "blue", 90, 98)
-    p_tone = pressure_tone(w_pct, "mint", 94, 99)
+    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
     used_s = gib(card.get("used"), g)
     tot_s = number(card["total"] / GIB, 0, "", g) if card.get("total") else g.missing
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)} MHz"
     rpm = f" ({card['fan_rpm']} rpm)" if card.get("fan_rpm") is not None else ""
-    rx_tx = f"RX {rate(card.get('rx'), g)} / TX {rate(card.get('tx'), g)} MiB/s"
-    ed = f"Enc/Dec {number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
-    uid = (card.get("uuid") or g.missing).removeprefix("GPU-")[:8]
+    rx_s = rate(card.get("rx"), g)
+    tx_s = rate(card.get("tx"), g)
+    rx_unit = "/s" if ("GB" in rx_s or "GB" in tx_s) else " M/s"
+    ed_s = f"{number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
+    use_block = inner_h >= 5
+    meter_fn = block_meter if use_block else meter
 
     def _bar_row(lbl, lbl_tone, pct, bar_tone, suffix):
-        sfx = f"{suffix:<15}"[:15]
-        bw = max(6, left_w - 6 - len(sfx) - 2)
-        return row((f" {lbl:<4} ", lbl_tone)) + meter(pct, bw, bar_tone, g) + row((" " + sfx, lbl_tone))
+        sfx_w = 18 if left_w >= 48 else 16
+        sfx = f"{suffix:<{sfx_w}}"[:sfx_w]
+        bw = max(6, left_w - 7 - len(sfx) - 2)
+        lbl_style = f"{lbl_tone}_bold" if (use_block and lbl_tone in ("mint", "blue")) else lbl_tone
+        return row((f" {lbl:<5} ", lbl_style)) + meter_fn(pct, bw, bar_tone, g) + row(("  " + sfx, lbl_tone))
 
-    left_rows = [
-        _bar_row("GPU", "mint", gpu_p, "mint", f"{number(gpu_p, 0, '%', g):>4}"),
-        _bar_row("VRAM", m_tone, fill_p, m_tone, f"{number(fill_p, 0, '%', g):>4} {used_s}/{tot_s}G"),
-        _bar_row("PWR", p_tone, w_pct, p_tone, f"{number(w_pct, 0, '%', g):>4} {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W"),
-        row((f" {clk}   Fan {number(card.get('fan'), 0, '%', g)}   MC {number(card.get('mem'), 0, '%', g)}", "plain")),
-    ]
+    r_gpu = _bar_row("GPU", "mint", gpu_p, "mint", f"{number(gpu_p, 0, '%', g):>4}")
+    r_vram = _bar_row("VRAM", m_tone, fill_p, m_tone, f"{number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s} GB")
+    r_pwr = _bar_row("PWR", p_tone, w_pct, p_tone, f"{number(w_pct, 0, '%', g):>4}  {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W")
+
     mid_rows = []
     if mid_w:
-        metric, mlabel = GRAPHS[state.view.graph]
-        ceil_v = 120 if metric in ("junction", "core") else 100
-        sp = multi_trace([(state.history[(card["id"], metric)], "mint")], max(8, mid_w - len(mlabel) - 3), 1, ceiling=ceil_v, glyphs=g)[0]
-        bus_line = f"{rx_tx}   {ed}" if mid_w >= 42 else f"RX/TX {rate(card.get('rx'), g)}/{rate(card.get('tx'), g)} M/s  E/D {number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
-        mid_rows = [
-            row((f"Clk {clk}", "plain")),
-            row((f"Fan {number(card.get('fan'), 0, '%', g)}{rpm}   MC {number(card.get('mem'), 0, '%', g)}", "plain")),
-            row((bus_line, "dim")),
-            row((f"{mlabel}: ", "dim")) + sp,
+        if inner_h >= 5:
+            left_rows = [r_gpu, [], r_vram, [], r_pwr]
+            mid_rows = [
+                row((f"Clk {clk}", "plain")),
+                row((f"Fan {number(card.get('fan'), 0, '%', g)}{rpm}", "plain")),
+                row((f"RX/TX {rx_s}/{tx_s}{rx_unit}", "dim")),
+                row((f"MC  {number(card.get('mem'), 0, '%', g)}", "plain")),
+                row((f"Enc/Dec {ed_s}", "dim")),
+            ]
+        else:
+            left_rows = [r_gpu, r_vram, r_pwr, []]
+            mc_ed = (
+                f"MC {number(card.get('mem'), 0, '%', g)}  Enc/Dec {ed_s}"
+                if mid_w >= 21
+                else f"MC {number(card.get('mem'), 0, '%', g)}  E/D {ed_s}"
+            )
+            mid_rows = [
+                row((f"Clk {clk}", "plain")),
+                row((f"Fan {number(card.get('fan'), 0, '%', g)}{rpm}", "plain")),
+                row((f"RX/TX {rx_s}/{tx_s}{rx_unit}", "dim")),
+                row((mc_ed, "plain")),
+            ]
+    else:
+        left_rows = [
+            r_gpu,
+            r_vram,
+            r_pwr,
+            row((f" {clk}   Fan {number(card.get('fan'), 0, '%', g)}{rpm}   MC {number(card.get('mem'), 0, '%', g)}", "plain")),
         ]
-        # Replace left row 4 with UUID + NVLink partner sentence when mid pane is present.
-        nv_txt = nvlink_label(card, g) or "none"
-        left_rows[3] = row((f" NVLink {nv_txt}   UUID {uid}", "dim"))
 
     t_rows = _thermal_block(card, state.peaks.get((card["id"], "junction")), therm_w, inner_h, g)
     body = []
@@ -406,7 +437,7 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
         ln = fit(left_rows[i] if i < len(left_rows) else [], left_w)
         if mid_w:
             ln += row((f" {g.v} ", "border")) + fit(mid_rows[i] if i < len(mid_rows) else [], mid_w)
-        ln += row((f" {g.v} ", "border")) + fit(t_rows[i], therm_w)
+        ln += row((f" {g.v} ", "border")) + fit(t_rows[i] if i < len(t_rows) else [], therm_w)
         body.append(ln)
     return box(title_l, title_r, body, width, b_tone, g)
 
@@ -443,12 +474,12 @@ def _gpu_card_grid(state, card, width, card_h, focused_card, g):
     link = f"{card['gen']}{g.times}{card['width']}" if card.get("gen") and card.get("width") else g.missing
     pk_j = state.peaks.get((card["id"], "junction"))
     m_tone = pressure_tone(fill_p, "blue", 90, 98)
-    p_tone = pressure_tone(w_pct, "mint", 94, 99)
+    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
 
     body = []
     pct_txt = number(gpu_p, 0, "%", g).rjust(4)
     body.append(row((" GPU ", "mint")) + meter(gpu_p, max(4, inner - 11), "mint", g) + row((" " + pct_txt, "mint")))
-    mem_gib = f"{used_s}/{tot_s}G"
+    mem_gib = f"{used_s}/{tot_s} GB"
     body.append(row((" MEM ", m_tone)) + meter(fill_p, max(4, inner - 12 - len(mem_gib)), m_tone, g)
                 + row((" " + number(fill_p, 0, "%", g).rjust(4), m_tone), (" " + mem_gib, "plain")))
     # Prominent Core & VRAM temperature pills right inside grid cards too.
@@ -488,7 +519,7 @@ def _rig_totals_card(state, width, card_h, g):
     pk_w = state.rig_peaks.get("watts")
     body = [
         row((f" Active   {active}/{n} GPUs", "mint")),
-        row((f" VRAM     {gib(used, g)} / {gib(total, g)} GiB", "blue")),
+        row((f" VRAM     {gib(used, g)} / {gib(total, g)} GB", "blue")),
         row((f" Power    {watts:.0f} / {limit:.0f} W" + (f"  (pk {pk_w:.0f}W)" if pk_w else ""), "plain")),
         row((f" NVLink   {pair_txt}", "aqua")),
         row((" Peak VRM ", "dim"), (f"{pk_j:.0f}{g.deg}" if pk_j is not None else g.missing, temp_tone(pk_j, "vram"))),
@@ -507,13 +538,13 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
 
     if inner < 72:
         cols = [("model", "GPU", model_w), ("gpu", "GPU", 5), ("fill", "MEM", 5),
-                ("size", "GiB", 9), ("core", "Core", 6), ("junction", "VRAM", 6), ("power", "W", 5)]
+                ("size", "GB", 9), ("core", "Core", 6), ("junction", "VRAM", 6), ("power", "W", 5)]
     else:
         base = [
             ("model", "GPU", model_w),
             ("gpu", "Load", 6),
             ("fill", "VRAM", 6),
-            ("size", "GiB", 10),
+            ("size", "GB", 10),
             ("core", "Core" + g.deg, 7),
             ("junction", "VRAM" + g.deg, 7),
         ]
@@ -577,7 +608,7 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
             "hot": (number(hot, 0, g.deg, g), temp_tone(hot, "hot")),
             "nv": (nv_txt, "badge_nv_focus" if partner else ("aqua" if c.get("nvlink", 0) > 0 else "dim")),
             "power": (f"{number(c.get('watts'), 0, '', g)}/{number(c.get('limit'), 0, '', g)}" if inner >= 72 else number(c.get("watts"), 0, "W", g),
-                      pressure_tone(w_pct, "plain", 94, 99)),
+                      pressure_tone(w_pct, "plain", 94, 100, strict_crit=True)),
             "fan": (number(c.get("fan"), 0, "", g), "plain"),
             "clocks": (f"{number(c.get('clock'), 0, '', g)}/{number(c.get('mclock'), 0, '', g)}", "plain"),
             "state": (st_txt, st_tone),
@@ -621,6 +652,10 @@ def resolve_gpu_layout(state, w, body_h):
     if n == 0:
         return "empty"
     if state.view.processes:
+        return "table"
+    if state.view.charts:
+        if w >= 76 and body_h >= n * 3 + 36:
+            return "rows"
         return "table"
     choice = state.view.layout
     if choice == "grid3" and w < 96:
@@ -695,6 +730,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
             visible = max(1, (max_h - 1 + row_gap) // pitch)
         state.view.gpu_page = visible
         state.view.gpu_scroll = max(0, min(state.view.gpu_scroll, max(0, n - visible)))
+        state.gpu_cards_overflow = need_scroll
 
         lines = []
         if need_scroll:
@@ -727,8 +763,16 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
     row_gap = 1 if (body_h >= 28 or mode == "stack") else 0
 
     if mode == "stack":
-        card_h = 6 if (max_h >= 12 or total_rows == 1) else 5
-        row_gap = 1
+        if total_rows * 8 - 1 <= max_h:
+            card_h, row_gap = 7, 1
+        elif total_rows * 7 <= max_h:
+            card_h, row_gap = 7, 0
+        elif max_h >= 8:
+            card_h, row_gap = 7, 1
+        elif max_h >= 6:
+            card_h, row_gap = 6, 1
+        else:
+            card_h, row_gap = 5, 1
     else:
         card_h = 5
         for cand in (7, 6, 5):
@@ -745,6 +789,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
         visible_rows = max(1, (max_h - 1 + row_gap) // pitch)
     state.view.gpu_page = visible_rows
     state.view.gpu_scroll = max(0, min(state.view.gpu_scroll, max(0, total_rows - visible_rows)))
+    state.gpu_cards_overflow = need_scroll
 
     lines = []
     if need_scroll:
@@ -777,3 +822,210 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
             panels.append([[] for _ in range(card_h)])
         lines.extend(hbox(panels, widths, gap=col_gap, total_width=w))
     return lines
+
+
+def _format_span(times, max_pts):
+    if not times or len(times) < 2:
+        return ""
+    window = list(times)[-max_pts:]
+    secs = max(0.0, window[-1] - window[0])
+    if secs >= 100:
+        return f"{secs / 60.0:.1f}m"
+    return f"{int(round(secs))}s"
+
+
+def _chart_spec(card, metric, g):
+    """Return (ceiling, warn_at, unit, live_text, tone, axis_top, axis_mid, axis_bot)."""
+    deg = g.deg
+    if metric == "junction":
+        val = card.get("junction")
+        return 120, 84, deg, number(val, 0, f"{deg}C", g), temp_tone(val, "vram"), f"120{deg}", f" 60{deg}", f"  0{deg}"
+    if metric == "core":
+        val = card.get("core")
+        return 100, 70, deg, number(val, 0, f"{deg}C", g), temp_tone(val, "core"), f"100{deg}", f" 50{deg}", f"  0{deg}"
+    if metric == "fill":
+        val = card.get("fill")
+        tone = pressure_tone(val, "blue", 90, 98)
+        used_s = gib(card.get("used"), g)
+        tot_s = number(card["total"] / GIB, 0, "", g) if card.get("total") else g.missing
+        live = f"{number(val, 0, '%', g)} {used_s}/{tot_s} GB" if val is not None else g.missing
+        return 100, 90, "%", live, tone, "100%", " 50%", "  0%"
+    if metric == "watts":
+        watts = card.get("watts")
+        limit = card.get("limit")
+        pct = 100.0 * watts / limit if watts is not None and limit else None
+        tone = pressure_tone(pct, "gold", 94, 100, strict_crit=True)
+        live = f"{number(watts, 0, 'W', g)}" if watts is not None else g.missing
+        return 100, 95, "%", live, tone, "100%", " 50%", "  0%"
+    if metric == "clock":
+        val = card.get("clock")
+        return 100, None, "%", number(val, 0, " MHz", g), "aqua", "100%", " 50%", "  0%"
+    if metric == "mclock":
+        val = card.get("mclock")
+        return 100, None, "%", number(val, 0, " MHz", g), "violet", "100%", " 50%", "  0%"
+    if metric == "mem":
+        val = card.get("mem")
+        return 100, None, "%", number(val, 0, "%", g), "aqua", "100%", " 50%", "  0%"
+    if metric == "fan":
+        val = card.get("fan")
+        return 100, None, "%", number(val, 0, "%", g), "blue", "100%", " 50%", "  0%"
+    # Default: gpu load
+    val = card.get("gpu")
+    return 100, None, "%", number(val, 0, "%", g), "mint", "100%", " 50%", "  0%"
+
+
+def _chart_tile(state, card, metric, width, height, focused_card, g):
+    inner_w = max(8, width - 2)
+    plot_h = max(2, height - 2)
+    focused = focused_card is not None and focused_card["id"] == card["id"]
+    partner = is_nvlink_partner(card, focused_card)
+    b_tone = "border_focus" if (focused or partner) else "border"
+    ptr = f" {g.pointer}" if focused else " "
+    mdl = short_gpu_name(card["name"], compact=inner_w < 30)
+    ceil_v, warn_at, unit, live, tone, ax_hi, ax_mid, ax_lo = _chart_spec(card, metric, g)
+
+    tl = row((f"{ptr}{card['index']} {g.dot} {mdl} ", "aqua_bold" if focused else "bold"))
+    tr = row((f" {live} ", tone))
+    if len(plain(tl)) + len(plain(tr)) + 3 > inner_w:
+        mdl_s = short_gpu_name(card["name"], compact=True)
+        tl = row((f"{ptr}{card['index']} {mdl_s} ", "aqua_bold" if focused else "bold"))
+    if len(plain(tl)) + len(plain(tr)) + 3 > inner_w and " " in live:
+        tr = row((f" {live.split()[0]} ", tone))
+
+    show_axis = inner_w >= 20
+    axis_w = 5 if show_axis else 0
+    plot_w = max(4, inner_w - axis_w - 1)
+    max_pts = plot_w * (2 if g.braille else 1)
+    samples = list(state.history[(card["id"], metric)])[-max_pts:]
+    valid = [v for v in samples if v is not None]
+
+    if not valid:
+        body = [[] for _ in range(plot_h)]
+        msg = "no sensor"
+        mid_r = plot_h // 2
+        pad_l = max(0, (inner_w - len(msg)) // 2)
+        body[mid_r] = fit([(" " * pad_l + msg, "dim")], inner_w)
+        bl = None
+        br = None
+    else:
+        traced = multi_trace([(samples, tone)], plot_w, plot_h, ceiling=ceil_v, warn_at=warn_at, glyphs=g)
+        mid_r = plot_h // 2 if plot_h >= 3 else -1
+        body = []
+        for r_i in range(plot_h):
+            if show_axis:
+                if r_i == 0:
+                    lbl = f"{ax_hi:>4} "
+                elif r_i == plot_h - 1:
+                    lbl = f"{ax_lo:>4} "
+                elif r_i == mid_r:
+                    lbl = f"{ax_mid:>4} "
+                else:
+                    lbl = "     "
+                body.append([(lbl, "dim")] + traced[r_i] + [(" ", "plain")])
+            else:
+                body.append(traced[r_i] + [(" ", "plain")])
+        lo_v, hi_v = min(valid), max(valid)
+        avg_v = sum(valid) / len(valid)
+        stat_full = f" lo {lo_v:.0f} avg {avg_v:.0f} hi {hi_v:.0f}{unit} "
+        stat_short = f" {lo_v:.0f}-{hi_v:.0f}{unit} "
+        span_s = _format_span(state.history["time"], max_pts)
+        br = row((f" {span_s} ", "dim")) if span_s else None
+        br_len = len(plain(br)) if br else 0
+        if len(stat_full) + br_len + 3 <= inner_w:
+            bl = row((stat_full, "dim"))
+        elif len(stat_short) + br_len + 3 <= inner_w:
+            bl = row((stat_short, "dim"))
+        else:
+            bl = None
+
+    return box(tl, tr, body, width, b_tone, g, bottom_left=bl, bottom_right=br)
+
+
+def render_gpu_history_grid(state, w, max_h, y_start, g):
+    """Render a scrollable, responsive multi-row per-GPU history chart grid."""
+    cards = state.cards
+    n = len(cards)
+    metric, raw_label = GRAPHS[state.view.graph % len(GRAPHS)]
+    mlabel = raw_label.replace("°", g.deg)
+    sub = " (%cap)" if metric == "watts" else (" (%max)" if metric in ("clock", "mclock") else "")
+    inner_w = max(12, w - 4)
+    inner_h = max(1, max_h - 2)
+
+    if n == 0:
+        tl = row((f" GPU HISTORY {g.dot} {mlabel} ", "mint_bold"))
+        return box(tl, row((" h: close ", "dim")), [row((" No NVIDIA GPUs detected", "amber"))], w, "border", g)
+
+    if n == 1 or inner_w < 50:
+        cols = 1
+    elif n in (2, 4) or inner_w < 82:
+        cols = 2
+    else:
+        cols = 3
+
+    col_gap = 1 if inner_w >= cols * 24 else 0
+    widths = split_widths(inner_w, cols, gap=col_gap)
+    total_rows = ceil(n / cols)
+
+    # Pick a balanced, meaningful tile height (5..10 rows = 3..8 Braille plot rows = 12..32 levels).
+    row_gap = 1 if inner_h >= 12 else 0
+    tile_h = 5
+    for cand in (10, 9, 8, 7, 6, 5):
+        if total_rows * cand + max(0, total_rows - 1) * row_gap <= inner_h:
+            tile_h = cand
+            break
+    else:
+        row_gap = 0
+        for cand in (8, 7, 6, 5):
+            if cand <= inner_h:
+                tile_h = cand
+                break
+        else:
+            tile_h = max(4, inner_h)
+
+    pitch = tile_h + row_gap
+    visible_rows = max(1, (inner_h + row_gap) // max(1, pitch))
+    state.view.chart_page = visible_rows
+    state.view.chart_scroll = max(0, min(state.view.chart_scroll, max(0, total_rows - visible_rows)))
+    start_r = state.view.chart_scroll
+    end_r = min(total_rows, start_r + visible_rows)
+    first_i = start_r * cols
+    last_i = min(n, end_r * cols)
+
+    focused_card = state.focused_card()
+    body = []
+    for r_idx in range(start_r, end_r):
+        if r_idx > start_r and row_gap:
+            body.append([])
+        row_y = y_start + 1 + len(body)
+        chunk = cards[r_idx * cols:(r_idx + 1) * cols]
+        panels = []
+        x_pos = 2
+        for c_idx, card in enumerate(chunk):
+            cw = widths[c_idx]
+            panels.append(_chart_tile(state, card, metric, cw, tile_h, focused_card, g))
+            state.gpu_hitboxes.append((row_y, row_y + tile_h, x_pos, x_pos + cw, card["id"]))
+            x_pos += cw + col_gap
+        while len(panels) < cols:
+            panels.append([[] for _ in range(tile_h)])
+        for line in hbox(panels, widths, gap=col_gap, total_width=inner_w):
+            body.append([(" ", "plain")] + line + [(" ", "plain")])
+
+    pad_rem = inner_h - len(body)
+    if pad_rem >= 2 and total_rows <= visible_rows:
+        body.insert(0, [])
+        # Shift chart hitboxes down by 1 row to match top padding.
+        n_hits = last_i - first_i
+        if n_hits > 0:
+            state.gpu_hitboxes[-n_hits:] = [
+                (y0 + 1, y1 + 1, x0, x1, cid) for (y0, y1, x0, x1, cid) in state.gpu_hitboxes[-n_hits:]
+            ]
+    while len(body) < inner_h:
+        body.append([])
+
+    idx_tag = f"({state.view.graph + 1}/{len(GRAPHS)})"
+    tl = row((f" GPU HISTORY {g.dot} {mlabel}{sub} ", "mint_bold"), (f"{idx_tag} ", "dim"))
+    scroll_hint = f"{g.up}{g.down} {first_i + 1}-{last_i}/{n}   " if total_rows > visible_rows else ""
+    tr_full = row((f" {scroll_hint}m: metric   h: close ", "dim"))
+    tr_short = row((f" {scroll_hint}h: close ", "dim"))
+    tr = tr_full if len(plain(tl)) + len(plain(tr_full)) + 4 <= w - 2 else tr_short
+    return box(tl, tr, body[:inner_h], w, "border", g)
