@@ -208,6 +208,15 @@ class TestWidgetsAndTones(unittest.TestCase):
             self.assertEqual(len(txt), 10)
             self.assertFalse(any(0x2800 <= ord(ch) <= 0x28FF for ch in txt))
 
+    def test_rate_pair_shared_units(self):
+        self.assertEqual(w.rate_pair(410, 614), "0.4/0.6 M/s")
+        self.assertEqual(w.rate_pair(650000, 720000), "635/703 M/s")
+        # Mixed MB/s + GB/s converts both to GB/s instead of implying 0.4 GB/s.
+        self.assertEqual(w.rate_pair(410, 19968 * 1024), "0.0/19.5 GB/s")
+        self.assertEqual(w.rate_pair(650000, 19968 * 1024), "0.6/19.5 GB/s")
+        self.assertEqual(w.rate_pair(12698 * 1024, 19968 * 1024), "12.4/19.5 GB/s")
+        self.assertEqual(w.rate_pair(None, None, w.ASCII), "-/-")
+
 
 class TestLayoutAndState(unittest.TestCase):
     def test_responsive_matrix_all_modes(self):
@@ -296,8 +305,9 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertNotIn("NVLink ", txt)
         self.assertNotIn("Load:", txt)
         self.assertIn("Fan 0% (0 rpm)", txt)
-        self.assertIn("Enc/Dec", txt)
-        self.assertIn("MC  ", txt)
+        self.assertIn("Core Clock", txt)
+        self.assertIn("Memory Clock", txt)
+        self.assertRegex(txt, r"MC \d+% +Enc/Dec \d+/\d+")
 
     def test_history_chart_grid_and_missing_sensor(self):
         s = build_state()

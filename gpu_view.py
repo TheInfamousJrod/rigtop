@@ -16,7 +16,7 @@ from widgets import (
     number,
     plain,
     pressure_tone,
-    rate,
+    rate_pair,
     row,
     split_widths,
     temp_pill,
@@ -227,7 +227,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
     m_tone = pressure_tone(fill_p, "blue", 90, 98)
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)}"
     link = f"{card['gen']}{g.times}{card['width']}" if card.get("gen") and card.get("width") else g.missing
-    rx_tx = f"{rate(card.get('rx'), g)}/{rate(card.get('tx'), g)}"
+    rx_tx = rate_pair(card.get("rx"), card.get("tx"), g)
     mc_s = f"{number(card.get('mem'), 0, '%', g)}"
     ed_s = f"{number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
     uid = (card.get("uuid") or g.missing).removeprefix("GPU-")[:8]
@@ -260,7 +260,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
 
         # Middle row 2: fixed-width columns so clocks/MC/PCIe align vertically across all GPUs.
         if detail:
-            mr2 = row((f"RX/TX {rx_tx:>9} MiB/s", "plain"), (f"   E/D {ed_s:<5}", "dim"),
+            mr2 = row((f"RX/TX {rx_tx:>13}", "plain"), (f"   E/D {ed_s:<5}", "dim"),
                       (f"   {fan_s}{rpm_s}", "plain"), ("   Src ", "dim"), (src, "gold" if card.get("source") else "dim"))
             if mid_w >= 64:
                 mr2 += row((f"   UUID {uid}", "dim"))
@@ -273,7 +273,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
             if mid_w >= 58:
                 pieces.append((f"   PCIe {link:<4}", "dim"))
             if mid_w >= 74:
-                pieces.append((f"   {rx_tx:>9} M/s", "dim"))
+                pieces.append((f"   {rx_tx:>13}", "dim"))
             if mid_w >= 88:
                 pieces.append((f"   E/D {ed_s:<5}", "dim"))
             tail_len = len(plain(row(*pieces)))
@@ -304,13 +304,13 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         mid_rows.append(mr2)
 
         meta = row((f"{clk:>10} MHz", "plain"), (f"   MC {mc_s:>4}", "dim"), (f"   PCIe {link:<4}", "dim"),
-                   (f"   {rx_tx:>9} M/s", "dim"))
+                   (f"   {rx_tx:>13}", "dim"))
         if mid_w >= 76:
             meta += row((f"   E/D {ed_s:<5}", "dim"))
         if row_h == 3:
             if detail:
                 mid_rows.append(row((f"{bus}   UUID {uid}   Src ", "dim"), (src, "gold" if card.get("source") else "dim"),
-                                    (f"   {rx_tx} M/s   E/D {ed_s}", "plain")))
+                                    (f"   {rx_tx}   E/D {ed_s}", "plain")))
             else:
                 pwr_col = f"{number(watts, 0, '', g):>3}/{number(limit, 0, '', g):<3}W ({number(w_pct, 0, '%', g):>4})"
                 mr3 = row(("PWR ", p_tone), (pwr_col + "   ", p_tone)) + meta
@@ -319,7 +319,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
             mr3 = row(("PWR  ", p_tone)) + meter(w_pct, bar_w, p_tone, g) + row((p_sfx.ljust(sfx_w), p_tone))
             mid_rows.append(mr3)
             if detail:
-                meta = row((f"UUID {uid}   RX/TX {rx_tx} MiB/s   E/D {ed_s}   Src ", "dim"), (src, "gold" if card.get("source") else "dim"))
+                meta = row((f"UUID {uid}   RX/TX {rx_tx}   E/D {ed_s}   Src ", "dim"), (src, "gold" if card.get("source") else "dim"))
             mid_rows.append(meta)
 
     out = []
@@ -358,7 +358,7 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     therm_w = _thermal_zone_width(inner)
     rem = inner - therm_w - 3
     if inner_h >= 5:
-        want_mid = 21 if rem >= 72 else 20
+        want_mid = 23 if rem >= 74 else 22
         min_rem = want_mid + 39
     else:
         want_mid = 23 if rem >= 70 else 21
@@ -381,9 +381,7 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     tot_s = number(card["total"] / GIB, 0, "", g) if card.get("total") else g.missing
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)} MHz"
     rpm = f" ({card['fan_rpm']} rpm)" if card.get("fan_rpm") is not None else ""
-    rx_s = rate(card.get("rx"), g)
-    tx_s = rate(card.get("tx"), g)
-    rx_unit = "/s" if ("GB" in rx_s or "GB" in tx_s) else " M/s"
+    rx_tx = rate_pair(card.get("rx"), card.get("tx"), g)
     ed_s = f"{number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
     use_block = inner_h >= 5
     meter_fn = block_meter if use_block else meter
@@ -403,12 +401,26 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     if mid_w:
         if inner_h >= 5:
             left_rows = [r_gpu, [], r_vram, [], r_pwr]
+            c_clk = number(card.get("clock"), 0, " MHz", g)
+            m_clk = number(card.get("mclock"), 0, " MHz", g)
+            c_lbl = "Core Clock" if mid_w >= 22 else "Core Clk"
+            m_lbl = "Memory Clock" if mid_w >= 22 else "Mem Clk"
+            c_gap = max(1, mid_w - len(c_lbl) - len(c_clk))
+            m_gap = max(1, mid_w - len(m_lbl) - len(m_clk))
+            mc_txt = f"MC {number(card.get('mem'), 0, '%', g)}"
+            ed_full = f"Enc/Dec {ed_s}"
+            if len(mc_txt) + 2 + len(ed_full) <= mid_w:
+                mc_row = row((mc_txt, "plain"), ("  " + ed_full, "dim"))
+            elif len(mc_txt) + 1 + len(ed_full) <= mid_w:
+                mc_row = row((mc_txt, "plain"), (" " + ed_full, "dim"))
+            else:
+                mc_row = row((mc_txt, "plain"), (f"  E/D {ed_s}", "dim"))
             mid_rows = [
-                row((f"Clk {clk}", "plain")),
+                row((f"{c_lbl}{' ' * c_gap}{c_clk}", "aqua_bold")),
+                row((f"{m_lbl}{' ' * m_gap}{m_clk}", "violet_bold")),
                 row((f"Fan {number(card.get('fan'), 0, '%', g)}{rpm}", "plain")),
-                row((f"RX/TX {rx_s}/{tx_s}{rx_unit}", "dim")),
-                row((f"MC  {number(card.get('mem'), 0, '%', g)}", "plain")),
-                row((f"Enc/Dec {ed_s}", "dim")),
+                row((f"RX/TX {rx_tx}", "dim")),
+                mc_row,
             ]
         else:
             left_rows = [r_gpu, r_vram, r_pwr, []]
@@ -420,7 +432,7 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
             mid_rows = [
                 row((f"Clk {clk}", "plain")),
                 row((f"Fan {number(card.get('fan'), 0, '%', g)}{rpm}", "plain")),
-                row((f"RX/TX {rx_s}/{tx_s}{rx_unit}", "dim")),
+                row((f"RX/TX {rx_tx}", "dim")),
                 row((mc_ed, "plain")),
             ]
     else:
@@ -615,7 +627,7 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
             "mc": (number(c.get("mem"), 0, "", g), "plain"),
             "link": (link, "dim"),
             "source": (c.get("source") or "n/a", "gold"),
-            "traffic": (f"{rate(c.get('rx'), g)}/{rate(c.get('tx'), g)}", "plain"),
+            "traffic": (rate_pair(c.get("rx"), c.get("tx"), g), "plain"),
             "bus": (c.get("bus") or g.missing, "dim"),
         }
         line = []

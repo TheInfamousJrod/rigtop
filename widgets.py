@@ -138,6 +138,24 @@ def rate(kib_per_s, glyphs=UNICODE):
     return f"{mib:.1f}"
 
 
+def rate_pair(rx_kib, tx_kib, glyphs=UNICODE):
+    """Format an RX/TX pair using one consistent unit (M/s or GB/s) so mixed rates stay accurate."""
+    if rx_kib is None and tx_kib is None:
+        return f"{glyphs.missing}/{glyphs.missing}"
+    rx_m = None if rx_kib is None else rx_kib / 1024.0
+    tx_m = None if tx_kib is None else tx_kib / 1024.0
+    if (rx_m is not None and rx_m >= 1000) or (tx_m is not None and tx_m >= 1000):
+        def _gb(v):
+            return glyphs.missing if v is None else f"{v / 1024:.1f}"
+        return f"{_gb(rx_m)}/{_gb(tx_m)} GB/s"
+
+    def _mb(v):
+        if v is None:
+            return glyphs.missing
+        return f"{v:.0f}" if v >= 100 else f"{v:.1f}"
+    return f"{_mb(rx_m)}/{_mb(tx_m)} M/s"
+
+
 def uptime_str(seconds):
     if seconds is None or seconds < 0:
         return ""
