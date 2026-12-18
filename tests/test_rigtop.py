@@ -13,6 +13,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import gpu
+import gpu_drm
 import gpu_view
 import host
 import layout
@@ -56,6 +57,24 @@ def make_host(load=42.0, n_dimms=4, missing=False, ecc=(0, 0)):
         swap=SimpleNamespace(used=round(2.8 * GIB) if not missing else 0, total=8 * GIB),
         dimms=dimms,
         ecc=ecc,
+        storage=dict(
+            used=round(4.2 * w.TIB),
+            free=round(6.8 * w.TIB),
+            total=round(11.0 * w.TIB),
+            fullest_pct=84.0,
+            fullest_mount="/",
+            rd_bps=4.8 * GIB,
+            wr_bps=120 * w.MIB,
+            nvme_max=41.0,
+        ),
+        network=dict(
+            rx_bps=1.1 * GIB,
+            tx_bps=42 * w.MIB,
+            link_mbps=10000,
+            link_up=True,
+            err=0,
+            drop=0,
+        ),
         processes={
             100: dict(pid=100, name="systemd", label="systemd", cmdline="/sbin/init", user="root", state="S", threads=1, rss=20 * w.MIB, cpu=0.1),
             691939: dict(pid=691939, name="VLLM::Worker_TP", label="VLLM::Worker_TP0_EP0", cmdline="VLLM::Worker_TP0_EP0", user="root", state="R", threads=80, rss=9 * GIB, cpu=105.0),
@@ -236,6 +255,10 @@ class TestLayoutAndState(unittest.TestCase):
             {"processes": True, "sort": "g", "cmdline": True},
             {"detail": True, "threads_ghz": True},
             {"help": True},
+            {"menu": True},
+            {"show_ram": False, "show_cpu": False, "show_summary": False, "show_storage": False, "show_gpu_procs": False},
+            {"show_gpu_procs": False},
+            {"show_summary": False, "show_storage": False},
             {"editing": True, "processes": True, "query": "z" * 48},
         ]
         for count in (0, 1, 9, 12):
@@ -349,15 +372,75 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertIn("GPU PROCESSES (5)", tall)
         self.assertIn("g: expand", tall)
         self.assertIsNotNone(s.gpu_proc_box)
-        # Tall vertical monitor fills GPU PROCESSES down to footer and shows extra rig stats (no empty bloat).
+        # Tall vertical monitor fills GPU PROCESSES down to footer and shows STORAGE & NETWORK box.
         vtall_frame = layout.render(s, 108, 105)
         self.assertEqual(s.gpu_proc_box[1], 104)  # flush with footer row 104
         vtall = "\n".join(w.plain(ln) for ln in vtall_frame)
-        for lbl in ("VRAM use", "VRAM free", "Hot max", "Peak VRAM", "Peak pwr", "Throttled", "Fans 0 rpm"):
+        for lbl in ("RIG AVERAGES & OUTLIERS", "STORAGE & NETWORK", "Disk used", "Disk free", "Fullest", "NVMe max", "Disk Rd", "Rd peak", "Net RX", "RX / 10G", "NIC link", "Net err/drp"):
             self.assertIn(lbl, vtall, lbl)
         # Pure ASCII check on tall vertical monitor with section dividers.
         vtall_ascii = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 105, glyphs=w.ASCII))
         self.assertTrue(all(ord(ch) < 128 or ch == "\n" for ch in vtall_ascii))
+
+    def test_storage_net_helpers_and_peak_reset(self):
+        self.assertTrue(host.is_physical_disk("nvme0n1"))
+        self.assertTrue(host.is_physical_disk("sda"))
+        self.assertFalse(host.is_physical_disk("nvme0n1p1"))
+        self.assertFalse(host.is_physical_disk("sda1"))
+        self.assertFalse(host.is_physical_disk("loop0"))
+        self.assertFalse(host.is_physical_disk("dm-0"))
+        self.assertTrue(host.is_physical_nic("enp6s0"))
+        self.assertTrue(host.is_physical_nic("eth0"))
+        self.assertFalse(host.is_physical_nic("lo"))
+        self.assertFalse(host.is_physical_nic("docker0"))
+        self.assertFalse(host.is_physical_nic("veth1234"))
+        self.assertFalse(host.is_physical_nic("tailscale0"))
+        self.assertEqual(w.cap_str(round(4.2 * w.TIB)), "4.2 TB")
+        self.assertEqual(w.cap_str(round(512 * GIB)), "512 GB")
+        self.assertEqual(w.bps_str(4.8 * GIB), "4.8 GB/s")
+        self.assertEqual(w.bps_str(120 * w.MIB), "120 M/s")
+        s = build_state()
+        self.assertGreater(s.io_peaks.get("disk_rd", 0), 0)
+        s.reset_peaks()
+        self.assertEqual(s.io_peaks, {})
+
+    def test_panels_menu_reflow_and_config_roundtrip(self):
+        s = build_state()
+        # Menu modal renders cleanly
+        s.view.menu = True
+        m_txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
+        self.assertIn("RIGTOP PANELS", m_txt)
+        self.assertIn("[x] 1  System RAM, Swap & DIMMs", m_txt)
+        self.assertIn("[x] 5  Storage & Network", m_txt)
+
+        # GPUs-only mode frees RAM/CPU/bottom rows so 9 GPUs expand from 2-row to 3-row bands at 115x40!
+        s.view = st.View(show_ram=False, show_cpu=False, show_summary=False, show_storage=False, show_gpu_procs=False)
+        gpu_only = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
+        self.assertNotIn("SYSTEM RAM", gpu_only)
+        self.assertNotIn("RIG AVERAGES & OUTLIERS", gpu_only)
+        self.assertIn("Hot ", gpu_only)  # 3-row band shows dedicated Hot/Peak row
+
+        # Hiding GPU processes places RIG AVERAGES & OUTLIERS and STORAGE & NETWORK side by side
+        s.view = st.View(show_gpu_procs=False)
+        no_gp = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 105))
+        self.assertIn("RIG AVERAGES & OUTLIERS", no_gp)
+        self.assertIn("STORAGE & NETWORK", no_gp)
+        self.assertNotIn("GPU PROCESSES", no_gp)
+
+        # All hidden shows recovery hint without crashing
+        s.view = st.View(show_ram=False, show_gpus=False, show_cpu=False, show_summary=False, show_storage=False, show_gpu_procs=False)
+        all_off = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
+        self.assertIn("All panels hidden", all_off)
+
+        # Config persistence round-trips show_* flags
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict("os.environ", {"XDG_CONFIG_HOME": tmp}):
+                v = st.View(show_ram=False, show_storage=False, show_gpu_procs=True)
+                st.save_config(v)
+                loaded = st.load_config()
+                self.assertFalse(loaded["show_ram"])
+                self.assertFalse(loaded["show_storage"])
+                self.assertTrue(loaded["show_gpu_procs"])
 
     def test_focused_charts_preserve_rig_outliers(self):
         s = build_state()
@@ -414,6 +497,152 @@ class TestLayoutAndState(unittest.TestCase):
                 for ch_idx, ch in enumerate(ln):
                     if ch == "│" and ch_idx > 0 and ch_idx < len(ln) - 1:
                         self.assertNotIn(ln[ch_idx - 1], "0123456789%", ln)
+
+
+class TestDrmMultiVendor(unittest.TestCase):
+    def _write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_amd_and_intel_sysfs_hwmon_fdinfo_and_mixed_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drm = root / "drm"
+            proc = root / "proc"
+            pci_ids = root / "pci.ids"
+            self._write(pci_ids, "1002  Advanced Micro Devices\n\t744c  Navi 31 [Radeon RX 7900 XTX]\n8086  Intel\n\te20b  Battlemage G21 [Arc B580]\n")
+
+            # Card 0: AMD RX 7900 XTX (amdgpu)
+            amd_pci = drm / "card0" / "device"
+            self._write(amd_pci / "uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n")
+            self._write(amd_pci / "vendor", "0x1002\n")
+            self._write(amd_pci / "device", "0x744c\n")
+            self._write(amd_pci / "unique_id", "0xdeadbeef12345678\n")
+            self._write(amd_pci / "gpu_busy_percent", "84\n")
+            self._write(amd_pci / "mem_busy_percent", "62\n")
+            self._write(amd_pci / "mem_info_vram_used", str(18 * GIB) + "\n")
+            self._write(amd_pci / "mem_info_vram_total", str(24 * GIB) + "\n")
+            self._write(amd_pci / "pp_dpm_sclk", "0: 500Mhz\n1: 2450Mhz *\n2: 2600Mhz\n")
+            self._write(amd_pci / "pp_dpm_mclk", "0: 96Mhz\n1: 1249Mhz *\n")
+            self._write(amd_pci / "current_link_speed", "16.0 GT/s PCIe\n")
+            self._write(amd_pci / "current_link_width", "16\n")
+            self._write(amd_pci / "max_link_speed", "16.0 GT/s PCIe\n")
+            self._write(amd_pci / "max_link_width", "16\n")
+            self._write(amd_pci / "pcie_bw", "1024 2048 256\n")
+            hw_amd = amd_pci / "hwmon" / "hwmon5"
+            self._write(hw_amd / "temp1_label", "edge\n")
+            self._write(hw_amd / "temp1_input", "61000\n")
+            self._write(hw_amd / "temp2_label", "junction\n")
+            self._write(hw_amd / "temp2_input", "79000\n")
+            self._write(hw_amd / "temp2_crit", "110000\n")
+            self._write(hw_amd / "temp3_label", "mem\n")
+            self._write(hw_amd / "temp3_input", "82000\n")
+            self._write(hw_amd / "power1_average", "312000000\n")
+            self._write(hw_amd / "power1_cap", "355000000\n")
+            self._write(hw_amd / "pwm1", "178\n")
+            self._write(hw_amd / "pwm1_max", "255\n")
+            self._write(hw_amd / "fan1_input", "2150\n")
+            (drm / "card0-DP-1").mkdir(parents=True)  # connector, must be ignored
+
+            # Card 1: Intel Arc B580 (xe)
+            int_pci = drm / "card1" / "device"
+            self._write(int_pci / "uevent", "DRIVER=xe\nPCI_SLOT_NAME=0000:05:00.0\n")
+            self._write(int_pci / "vendor", "0x8086\n")
+            self._write(int_pci / "device", "0xe20b\n")
+            self._write(int_pci / "tile0" / "memory" / "physical_vram_size_bytes", str(12 * GIB) + "\n")
+            self._write(int_pci / "tile0" / "gt0" / "freq0" / "act_freq", "2650\n")
+            self._write(int_pci / "tile0" / "gt0" / "freq0" / "max_freq", "2850\n")
+            self._write(int_pci / "current_link_speed", "16.0 GT/s PCIe\n")
+            self._write(int_pci / "current_link_width", "8\n")
+            hw_int = int_pci / "hwmon" / "hwmon6"
+            self._write(hw_int / "temp1_label", "pkg\n")
+            self._write(hw_int / "temp1_input", "54000\n")
+            self._write(hw_int / "temp2_label", "vram\n")
+            self._write(hw_int / "temp2_input", "66000\n")
+            self._write(hw_int / "energy1_input", "100000000\n")
+            self._write(hw_int / "power1_cap", "190000000\n")
+            self._write(hw_int / "fan1_input", "1400\n")
+
+            # Card 2: ASPEED BMC VGA (0x1a03) & Card 3: NVIDIA (0x10de) -> both must be skipped
+            bmc_pci = drm / "card2" / "device"
+            self._write(bmc_pci / "uevent", "DRIVER=ast\nPCI_SLOT_NAME=0000:08:00.0\n")
+            self._write(bmc_pci / "vendor", "0x1a03\n")
+            self._write(bmc_pci / "device", "0x2000\n")
+
+            nv_pci = drm / "card3" / "device"
+            self._write(nv_pci / "uevent", "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n")
+            self._write(nv_pci / "vendor", "0x10de\n")
+            self._write(nv_pci / "device", "0x2204\n")
+
+            # Per-process DRM fdinfo (including duplicate client-id FD to test dedup)
+            fd_amd = "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t16384 MiB\ndrm-engine-gfx:\t1000000000 ns\n"
+            self._write(proc / "4200" / "fdinfo" / "3", fd_amd)
+            self._write(proc / "4200" / "fdinfo" / "4", fd_amd)
+            fd_int = "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:05:00.0\ndrm-resident-vram0:\t4096 MiB\ndrm-engine-render:\t500000000 ns\n"
+            self._write(proc / "4300" / "fdinfo" / "3", fd_int)
+
+            with patch.object(gpu_drm.time, "monotonic", side_effect=[100.0, 101.0]):
+                collector = gpu_drm.DrmGpus(drm_root=drm, proc_root=proc, pci_ids_paths=(pci_ids,))
+                self.assertEqual(collector.count, 2)
+                cards1 = collector.sample(start_index=1)
+                self.assertEqual(len(cards1), 2)
+                # Advance energy & engine ns by 1s for delta test
+                self._write(hw_int / "energy1_input", "235000000\n")  # +135 J / 1s = 135 W
+                self._write(proc / "4200" / "fdinfo" / "3", fd_amd.replace("1000000000 ns", "1800000000 ns"))
+                self._write(proc / "4200" / "fdinfo" / "4", fd_amd.replace("1000000000 ns", "1800000000 ns"))
+                self._write(proc / "4300" / "fdinfo" / "3", fd_int.replace("500000000 ns", "1000000000 ns"))
+                cards2 = collector.sample(start_index=1)
+
+            amd, intel = cards2
+            self.assertEqual(amd["index"], 1)
+            self.assertEqual(amd["vendor"], "amd")
+            self.assertIn("7900 XTX", amd["name"])
+            self.assertEqual(amd["core"], 61.0)
+            self.assertEqual(amd["hotspot"], 79.0)  # amdgpu 'junction' -> hotspot
+            self.assertEqual(amd["junction"], 82.0)  # amdgpu 'mem' -> VRAM junction
+            self.assertEqual(amd["source"], "hwmon")
+            self.assertEqual(amd["watts"], 312.0)
+            self.assertEqual(amd["limit"], 355.0)
+            self.assertEqual(amd["fan"], 70)
+            self.assertEqual(amd["fan_rpm"], 2150)
+            self.assertEqual(amd["clock"], 2450)
+            self.assertEqual(amd["mclock"], 1249)
+            self.assertEqual(amd["gen"], 4)
+            self.assertEqual(amd["width"], 16)
+            self.assertEqual(len(amd["procs"]), 1)
+            self.assertEqual(amd["procs"][0]["used"], 16384 * w.MIB)  # deduplicated
+            self.assertEqual(amd["procs"][0]["gpu"], 80)
+
+            self.assertEqual(intel["index"], 2)
+            self.assertEqual(intel["vendor"], "intel")
+            self.assertIn("Arc B580", intel["name"])
+            self.assertEqual(intel["core"], 54.0)
+            self.assertEqual(intel["junction"], 66.0)
+            self.assertEqual(intel["source"], "hwmon")
+            self.assertAlmostEqual(intel["watts"], 135.0, places=1)
+            self.assertEqual(intel["limit"], 190.0)
+            self.assertEqual(intel["clock"], 2650)
+            self.assertEqual(intel["gpu"], 50)
+            self.assertEqual(intel["used"], 4096 * w.MIB)
+            self.assertEqual(intel["total"], 12 * GIB)
+
+            # Verify mixed NVIDIA + AMD + Intel rig + Intel coretemp CPU renders cleanly
+            s = st.State(hostname="mixed-rig")
+            h = make_host()
+            h["model"] = "Intel(R) Core(TM) i9-14900K"
+            h["temps"] = dict(primary=("Package id 0", 58.0), peak=("Core 3", 64.0), ccds=[("Core 0", 56.0), ("Core 3", 64.0)])
+            h["processes"][4200] = dict(pid=4200, name="vllm", label="vllm-rocm", cmdline="vllm-rocm", user="root", state="R", threads=16, rss=4 * GIB, cpu=80.0)
+            h["processes"][4300] = dict(pid=4300, name="llama", label="llama-sycl", cmdline="llama-sycl", user="root", state="R", threads=8, rss=2 * GIB, cpu=40.0)
+            mixed_cards = [make_cards(1)[0], amd, intel]
+            s.update(h, mixed_cards)
+            for wc, hc, charts in ((115, 40, False), (108, 105, False), (112, 83, True)):
+                s.view = st.View(charts=charts)
+                frame = layout.render(s, wc, hc)
+                self.assertEqual(len(frame), hc)
+                txt = "\n".join(w.plain(ln) for ln in frame)
+                self.assertIn("7900 XTX", txt)
+                self.assertIn("Arc B580", txt)
+                self.assertIn("C3", txt)  # Intel Core 3 shortened cleanly
 
 
 if __name__ == "__main__":

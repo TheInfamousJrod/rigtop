@@ -39,6 +39,15 @@ SORT = {
     "g": "GPU/card",
     "p": "PID",
 }
+SECTIONS = (
+    ("ram", "System RAM, Swap & DIMMs"),
+    ("gpus", "GPUs"),
+    ("cpu", "CPU & Threads"),
+    ("summary", "Rig Averages & Outliers"),
+    ("storage", "Storage & Network"),
+    ("gpu_procs", "GPU Processes"),
+)
+SECTION_KEYS = tuple(k for k, _ in SECTIONS)
 HISTORY_MAX = 300  # 5 minutes at 1s refresh
 
 
@@ -75,6 +84,32 @@ class View:
     graph: int = 0
     paused: bool = False
     help: bool = False
+    menu: bool = False
+    menu_cursor: int = 0
+    show_ram: bool = True
+    show_gpus: bool = True
+    show_cpu: bool = True
+    show_summary: bool = True
+    show_storage: bool = True
+    show_gpu_procs: bool = True
+
+    def section_enabled(self, key):
+        return bool(getattr(self, f"show_{key}", True))
+
+    def set_section(self, key, enabled):
+        if key in SECTION_KEYS:
+            setattr(self, f"show_{key}", bool(enabled))
+
+    def toggle_section(self, key):
+        if key in SECTION_KEYS:
+            cur = self.section_enabled(key)
+            setattr(self, f"show_{key}", not cur)
+            return not cur
+        return True
+
+    def reset_sections(self):
+        for key in SECTION_KEYS:
+            setattr(self, f"show_{key}", True)
 
     def apply_config(self, data):
         layout = data.get("layout")
@@ -98,6 +133,10 @@ class View:
             self.sort = sort
         if isinstance(data.get("reverse"), bool):
             self.reverse = data["reverse"]
+        for key in SECTION_KEYS:
+            val = data.get(f"show_{key}")
+            if isinstance(val, bool):
+                setattr(self, f"show_{key}", val)
 
 
 def load_config():
@@ -125,6 +164,9 @@ def save_config(view, expected_dimms=None):
         f"graph = {view.graph}",
         f'sort = "{view.sort}"',
         f"reverse = {'true' if view.reverse else 'false'}",
+    ] + [
+        f"show_{key} = {'true' if view.section_enabled(key) else 'false'}"
+        for key in SECTION_KEYS
     ]
     if isinstance(expected_dimms, int) and expected_dimms > 0:
         lines.append(f"expected_dimms = {expected_dimms}")
@@ -162,6 +204,7 @@ class State:
         self.chart_span = 0.0
         self.peaks = {}  # (card_id, metric) -> float
         self.rig_peaks = {}  # 'watts' | 'junction' | 'core' -> float
+        self.io_peaks = {}  # 'disk_rd' | 'disk_wr' | 'net_rx' | 'net_tx' -> float (bytes/s)
         self.toast_text = ""
         self.toast_until = 0.0
         self.gpu_hitboxes = []  # list of (y0, y1, x0, x1, card_id)
@@ -181,6 +224,7 @@ class State:
     def reset_peaks(self):
         self.peaks.clear()
         self.rig_peaks.clear()
+        self.io_peaks.clear()
         for card in self.cards:
             cid = card["id"]
             for key in ("junction", "core", "watts"):
@@ -229,6 +273,18 @@ class State:
         self.history["cpu"].append(host["cpu"])
         self.history["cpu_temp"].append(host["temps"]["primary"][1])
         self.history["ram"].append(host["ram"].percent)
+        sto = host.get("storage") or {}
+        net = host.get("network") or {}
+        for k, val in (
+            ("disk_rd", sto.get("rd_bps")),
+            ("disk_wr", sto.get("wr_bps")),
+            ("net_rx", net.get("rx_bps")),
+            ("net_tx", net.get("tx_bps")),
+        ):
+            if val is not None:
+                prev = self.io_peaks.get(k)
+                if prev is None or val > prev:
+                    self.io_peaks[k] = val
 
         for card in cards:
             card["fill"] = (

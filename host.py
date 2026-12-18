@@ -31,6 +31,14 @@ _MODEL_FLAGS = frozenset({"-m", "--model", "--model-path", "--served-model-name"
 _DIMM_STALE_LIMIT = 2
 _PEER_MAX_BYTES = 512 * (1 << 20)
 _PRIMARY_MIN_BYTES = 1 << 30
+_DISK_SPACE_TTL = 10.0
+_PART_DISK_RE = re.compile(r"^(?:nvme\d+n\d+p\d+|(?:sd|hd|vd|xvd)[a-z]+\d+|mmcblk\d+p\d+)$")
+_SKIP_DISK_PREFIXES = ("loop", "ram", "zram", "dm-", "md", "sr", "fd")
+_SKIP_NIC_PREFIXES = (
+    "lo", "docker", "br-", "veth", "virbr", "tailscale", "wg",
+    "tun", "tap", "cni", "flannel", "cali", "kube", "sit", "gre", "ip6tnl",
+)
+_SKIP_FSTYPES = frozenset({"squashfs", "tmpfs", "devtmpfs", "overlay", "proc", "sysfs", "autofs"})
 
 
 def read_text(path):
@@ -68,6 +76,61 @@ def sensors():
                 label = read_text(path.with_name(path.name.replace("_input", "_label")))
                 cpu.append((label or chip, path))
     return cpu, sorted(ram)
+
+
+def nvme_sensors():
+    """Return sorted list of NVMe composite temperature hwmon paths."""
+    paths = []
+    hwmon = Path("/sys/class/hwmon")
+    if not hwmon.exists():
+        return paths
+    for hw in hwmon.glob("hwmon*"):
+        if read_text(hw / "name") != "nvme":
+            continue
+        chosen = None
+        for inp in sorted(hw.glob("temp*_input")):
+            lbl = read_text(inp.with_name(inp.name.replace("_input", "_label"))).lower()
+            if lbl == "composite":
+                chosen = inp
+                break
+            if chosen is None:
+                chosen = inp
+        if chosen is not None:
+            paths.append(chosen)
+    return sorted(paths)
+
+
+def is_physical_disk(name):
+    if not name or name.startswith(_SKIP_DISK_PREFIXES):
+        return False
+    return not _PART_DISK_RE.match(name)
+
+
+def is_physical_nic(name):
+    if not name or name == "lo":
+        return False
+    return not name.startswith(_SKIP_NIC_PREFIXES)
+
+
+def _nic_link_mbps(iface):
+    txt = read_text(f"/sys/class/net/{iface}/speed")
+    if not txt:
+        return None
+    try:
+        val = int(txt)
+    except ValueError:
+        return None
+    if val <= 0 or val == 65535 or val > 400000:
+        return None
+    return val
+
+
+def _nic_is_up(iface, stats_map):
+    op = read_text(f"/sys/class/net/{iface}/operstate").lower()
+    if op:
+        return op == "up"
+    st = stats_map.get(iface)
+    return bool(st and st.isup)
 
 
 def cpu_temps(paths):
@@ -339,10 +402,132 @@ class Host:
         )
         self.cores = psutil.cpu_count(logical=False)
         self.cpu_paths, self.ram_paths = sensors()
+        self.nvme_paths = nvme_sensors()
         self._dimm_cache = {}
         self.procs = Processes()
         self.procs.sample(mode="all")
         self._prev_times = psutil.cpu_times(percpu=True)
+        self._prev_disk_io = None  # (ts, read_bytes, write_bytes)
+        self._prev_net_io = None   # (ts, rx_bytes, tx_bytes)
+        self._space_cache = None
+        self._space_ts = 0.0
+
+    def _sample_disk_space(self, now):
+        if self._space_cache is not None and (now - self._space_ts) < _DISK_SPACE_TTL:
+            return self._space_cache
+        used_tot = free_tot = size_tot = 0
+        fullest_pct = None
+        fullest_mount = ""
+        seen_devs = set()
+        found = False
+        try:
+            parts = psutil.disk_partitions(all=False)
+        except OSError:
+            parts = []
+        for p in parts:
+            if not p.device or not p.device.startswith("/dev/") or p.device.startswith("/dev/loop"):
+                continue
+            if (p.fstype or "").lower() in _SKIP_FSTYPES:
+                continue
+            try:
+                real_dev = os.path.realpath(p.device)
+            except OSError:
+                real_dev = p.device
+            if real_dev in seen_devs:
+                continue
+            seen_devs.add(real_dev)
+            try:
+                u = psutil.disk_usage(p.mountpoint)
+            except OSError:
+                continue
+            if u.total <= 0:
+                continue
+            found = True
+            used_tot += u.used
+            free_tot += u.free
+            size_tot += u.total
+            if fullest_pct is None or u.percent > fullest_pct:
+                fullest_pct = u.percent
+                fullest_mount = p.mountpoint
+        res = dict(
+            used=used_tot if found else None,
+            free=free_tot if found else None,
+            total=size_tot if found else None,
+            fullest_pct=fullest_pct,
+            fullest_mount=fullest_mount,
+        )
+        self._space_cache = res
+        self._space_ts = now
+        return res
+
+    def _sample_disk_io(self, now):
+        try:
+            counters = psutil.disk_io_counters(perdisk=True) or {}
+        except OSError:
+            return None, None
+        rd_tot = wr_tot = 0
+        found = False
+        for name, c in counters.items():
+            if is_physical_disk(name):
+                rd_tot += c.read_bytes
+                wr_tot += c.write_bytes
+                found = True
+        if not found:
+            return None, None
+        prev = self._prev_disk_io
+        self._prev_disk_io = (now, rd_tot, wr_tot)
+        if prev is None:
+            return 0.0, 0.0
+        dt = now - prev[0]
+        if dt <= 0.05:
+            return 0.0, 0.0
+        return max(0, rd_tot - prev[1]) / dt, max(0, wr_tot - prev[2]) / dt
+
+    def _sample_net(self, now):
+        try:
+            counters = psutil.net_io_counters(pernic=True) or {}
+        except OSError:
+            return dict(rx_bps=None, tx_bps=None, link_mbps=None, link_up=False, err=None, drop=None)
+        try:
+            stats_map = psutil.net_if_stats() or {}
+        except OSError:
+            stats_map = {}
+        rx_tot = tx_tot = err_tot = drop_tot = 0
+        best_mbps = None
+        any_up = False
+        found = False
+        for iface, c in counters.items():
+            if not is_physical_nic(iface):
+                continue
+            found = True
+            rx_tot += c.bytes_recv
+            tx_tot += c.bytes_sent
+            err_tot += c.errin + c.errout
+            drop_tot += c.dropin + c.dropout
+            up = _nic_is_up(iface, stats_map)
+            if up:
+                any_up = True
+                mbps = _nic_link_mbps(iface)
+                if mbps is None:
+                    st_i = stats_map.get(iface)
+                    if st_i and 0 < st_i.speed <= 400000 and st_i.speed != 65535:
+                        mbps = st_i.speed
+                if mbps is not None and (best_mbps is None or mbps > best_mbps):
+                    best_mbps = mbps
+        if not found:
+            return dict(rx_bps=None, tx_bps=None, link_mbps=None, link_up=False, err=None, drop=None)
+        prev = self._prev_net_io
+        self._prev_net_io = (now, rx_tot, tx_tot)
+        if prev is None or (now - prev[0]) <= 0.05:
+            rx_bps = tx_bps = 0.0
+        else:
+            dt = now - prev[0]
+            rx_bps = max(0, rx_tot - prev[1]) / dt
+            tx_bps = max(0, tx_tot - prev[2]) / dt
+        return dict(
+            rx_bps=rx_bps, tx_bps=tx_bps, link_mbps=best_mbps,
+            link_up=any_up, err=err_tot, drop=drop_tot,
+        )
 
     def _sample_dimms(self):
         out = []
@@ -378,11 +563,18 @@ class Host:
         except OSError:
             loadavg = None
         processes, proc_count = self.procs.sample(mode=proc_mode, pids=gpu_pids)
+        now = time.monotonic()
+        space = self._sample_disk_space(now)
+        rd_bps, wr_bps = self._sample_disk_io(now)
+        nvme_vals = [t for p in self.nvme_paths if (t := temperature(p, retries=0)) is not None]
+        storage = dict(space, rd_bps=rd_bps, wr_bps=wr_bps, nvme_max=max(nvme_vals) if nvme_vals else None)
+        network = self._sample_net(now)
         return dict(
             model=self.model, cores=self.cores, loads=loads, cpu=cpu, breakdown=breakdown,
             freqs=freqs, loadavg=loadavg, uptime=read_uptime(),
             temps=cpu_temps(self.cpu_paths), ram=psutil.virtual_memory(),
             swap=psutil.swap_memory(), dimms=self._sample_dimms(), ecc=read_ecc(),
+            storage=storage, network=network,
             processes=processes, proc_count=proc_count,
         )
 

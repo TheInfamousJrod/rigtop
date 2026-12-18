@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 
+TIB = 1 << 40
 GIB = 1 << 30
 MIB = 1 << 20
 _BRAILLE_DOTS = ((1, 2, 4, 64), (8, 16, 32, 128))
@@ -156,6 +157,34 @@ def rate_pair(rx_kib, tx_kib, glyphs=UNICODE):
     return f"{_mb(rx_m)}/{_mb(tx_m)} M/s"
 
 
+def cap_str(value, glyphs=UNICODE):
+    """Format byte capacity cleanly as TB or GB with a single space."""
+    if value is None:
+        return glyphs.missing
+    if value >= TIB:
+        tv = value / TIB
+        return f"{tv:.1f} TB" if tv < 100 else f"{tv:.0f} TB"
+    if value >= GIB:
+        gv = value / GIB
+        return f"{gv:.1f} GB" if gv < 100 else f"{gv:.0f} GB"
+    return f"{value / MIB:.0f} MB"
+
+
+def bps_str(value, glyphs=UNICODE):
+    """Format bytes/sec cleanly as GB/s, M/s, or K/s."""
+    if value is None:
+        return glyphs.missing
+    if value >= 1000 * MIB:
+        return f"{value / GIB:.1f} GB/s"
+    if value >= 100 * MIB:
+        return f"{value / MIB:.0f} M/s"
+    if value >= MIB:
+        return f"{value / MIB:.1f} M/s"
+    if value >= 1024:
+        return f"{value / 1024:.0f} K/s"
+    return "0.0 M/s"
+
+
 def uptime_str(seconds):
     if seconds is None or seconds < 0:
         return ""
@@ -202,6 +231,16 @@ def temp_tone(deg, kind="core"):
         if deg >= 80:
             return "orange"
         if deg >= 65:
+            return "gold"
+        return "mint"
+    if kind == "nvme":
+        if deg >= 75:
+            return "crit"
+        if deg >= 70:
+            return "orange"
+        if deg >= 62:
+            return "amber"
+        if deg >= 50:
             return "gold"
         return "mint"
     if kind == "dimm":

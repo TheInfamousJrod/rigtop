@@ -11,9 +11,10 @@ import threading
 import time
 
 from gpu import Nvidia
+from gpu_drm import DrmGpus
 from host import Host
 from layout import render, resolve_gpu_layout
-from state import GRAPHS, LAYOUTS, LAYOUT_LABELS, SORT, State, load_config, save_config
+from state import GRAPHS, LAYOUTS, LAYOUT_LABELS, SECTION_KEYS, SECTIONS, SORT, State, load_config, save_config
 from thermals import MemoryChannels
 from widgets import ASCII, UNICODE, plain
 
@@ -143,10 +144,11 @@ def palette(no_color=False):
 
 
 class Sampler:
-    """Daemon thread that polls NVML/NvAPI/procfs off the curses UI thread."""
+    """Daemon thread that polls NVML/NvAPI/DRM/procfs off the curses UI thread."""
 
-    def __init__(self, gpu, channels, host, note, interval, state):
+    def __init__(self, gpu, drm, channels, host, note, interval, state):
         self._gpu = gpu
+        self._drm = drm
         self._channels = channels
         self._host = host
         self._note = note
@@ -161,8 +163,10 @@ class Sampler:
 
     def poll_once(self):
         cards = self._gpu.sample() if self._gpu else []
-        if self._channels:
+        if self._channels and cards:
             self._channels.fill(cards)
+        if self._drm:
+            cards.extend(self._drm.sample(start_index=len(cards)))
         gpu_pids = {p["pid"] for c in cards for p in (c.get("procs") or ())}
         if self._state.view.processes:
             mode = "all"
@@ -243,8 +247,38 @@ def handle_key(state, key, sampler, h, w):
             v.help = False
         return True
 
+    if v.menu:
+        if key in ("v", "V", "\x1b"):
+            v.menu = False
+        elif key in (curses.KEY_UP, "k"):
+            v.menu_cursor = (v.menu_cursor - 1) % len(SECTIONS)
+        elif key in (curses.KEY_DOWN, "j"):
+            v.menu_cursor = (v.menu_cursor + 1) % len(SECTIONS)
+        elif key in (" ", "\n", "\r", curses.KEY_ENTER):
+            k, lbl = SECTIONS[v.menu_cursor]
+            now_on = v.toggle_section(k)
+            state.set_toast(f"{lbl}: {'ON' if now_on else 'OFF'}")
+        elif isinstance(key, str) and key in "123456":
+            idx = int(key) - 1
+            v.menu_cursor = idx
+            k, lbl = SECTIONS[idx]
+            now_on = v.toggle_section(k)
+            state.set_toast(f"{lbl}: {'ON' if now_on else 'OFF'}")
+        elif key in ("a", "A", "0"):
+            v.reset_sections()
+            state.set_toast("All panels shown")
+        elif key == "S":
+            try:
+                path = save_config(v, state.expected_dimms)
+                state.set_toast(f"Saved {path.name}")
+            except OSError as exc:
+                state.set_toast(f"Save failed: {exc}")
+        return True
+
     if key == "?":
         v.help = True
+    elif key == "v" and not v.processes:
+        v.menu = True
     elif key == "\x1b":
         # Step-wise unwind instead of discarding every toggle at once.
         if v.processes:
@@ -472,7 +506,23 @@ def main():
     parser.add_argument("--height", type=int, help="snapshot lines (default 40)")
     parser.add_argument("--interval", type=float, default=1.0, help="refresh in seconds (0.5-30)")
     parser.add_argument("--nvml-only", action="store_true", help="skip optional NvAPI memory channels")
+    parser.add_argument("--only", help=f"show only these comma-separated panels ({','.join(SECTION_KEYS)})")
+    parser.add_argument("--hide", help=f"hide these comma-separated panels ({','.join(SECTION_KEYS)})")
     args = parser.parse_args()
+
+    def _parse_panels(raw, flag_name):
+        chosen = []
+        for tok in raw.split(","):
+            name = tok.strip().lower()
+            if not name:
+                continue
+            if name not in SECTION_KEYS:
+                parser.error(f"unknown panel {name!r} for {flag_name} (choose from {', '.join(SECTION_KEYS)})")
+            chosen.append(name)
+        return chosen
+
+    only_panels = _parse_panels(args.only, "--only") if args.only else None
+    hide_panels = _parse_panels(args.hide, "--hide") if args.hide else None
 
     if not 0.5 <= args.interval <= 30:
         parser.error("interval must be between 0.5 and 30 seconds")
@@ -490,6 +540,12 @@ def main():
         state.view.gpu_list = True
     if args.hide_peers:
         state.view.hide_peers = True
+    if only_panels is not None:
+        for key in SECTION_KEYS:
+            state.view.set_section(key, key in only_panels)
+    if hide_panels is not None:
+        for key in hide_panels:
+            state.view.set_section(key, False)
 
     glyphs = ASCII if args.ascii else UNICODE
     no_color = args.no_color or bool(os.environ.get("NO_COLOR"))
@@ -497,20 +553,32 @@ def main():
     with ExitStack() as stack:
         host = Host()
         note = ""
-        gpu = channels = None
+        gpu = drm = channels = None
+        nv_err = ""
+        nv_buses = set()
         try:
             gpu = Nvidia()
             stack.callback(gpu.close)
+            nv_buses = {d.bus.lower() for d in getattr(gpu, "devices", ()) if getattr(d, "bus", None)}
         except (RuntimeError, OSError) as error:
-            note = f"NVML unavailable: {error}"
+            nv_err = str(error)
+        try:
+            cand_drm = DrmGpus(exclude_buses=nv_buses)
+            if cand_drm.count > 0:
+                drm = cand_drm
+                stack.callback(drm.close)
+        except OSError:
+            drm = None
         if gpu and not args.nvml_only:
             try:
                 channels = MemoryChannels()
                 stack.callback(channels.close)
             except (RuntimeError, OSError, AttributeError):
                 note = "NvAPI unavailable (NVML only)"
+        if not gpu and not drm and nv_err:
+            note = f"No GPUs detected (NVML: {nv_err})"
 
-        sampler = Sampler(gpu, channels, host, note, args.interval, state)
+        sampler = Sampler(gpu, drm, channels, host, note, args.interval, state)
 
         if args.once:
             time.sleep(0.25)

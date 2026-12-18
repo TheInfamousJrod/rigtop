@@ -1,6 +1,6 @@
 # RigTop
 
-A single-screen, read-only Linux terminal monitor for multi-GPU NVIDIA workstations and local AI servers. It puts `nvtop`-style per-GPU telemetry (including rootless GeForce VRAM junction temperatures and NVLink peer pairing) next to `btop`-style CPU, system RAM, ECC, DIMM temperature, and process views in one SSH session, with no root required and nothing left running after you quit.
+A single-screen, read-only Linux terminal monitor for multi-GPU workstations and local AI servers (NVIDIA, AMD, and Intel GPUs; AMD and Intel CPUs). It puts `nvtop`-style per-GPU telemetry (including rootless GeForce VRAM junction temperatures and NVLink peer pairing) next to `btop`-style CPU, system RAM, ECC, DIMM temperature, Storage & Network, and process views in one SSH session, with no root required and nothing left running after you quit.
 
 ![RigTop default 1-GPU-per-row view (simulated 9-GPU load, 115x40)](assets/rigtop-default.png)
 
@@ -22,7 +22,8 @@ RigTop checks NVML's standard memory temperature field first. When that comes ba
 
 ## Requirements
 
-- Linux with an NVIDIA driver (`libnvidia-ml.so.1`; optional `libnvidia-api.so.1` for GeForce VRAM junction and hotspot temperatures)
+- Linux with NVIDIA (`libnvidia-ml.so.1`; optional `libnvidia-api.so.1` for GeForce VRAM junction and hotspot temperatures), AMD (`amdgpu`/`radeon` DRM `sysfs`/`hwmon`/`fdinfo`), or Intel (`xe`/`i915` DRM `sysfs`/`hwmon`/`fdinfo`) GPUs, including mixed-vendor hosts
+- AMD (`k10temp`/`zenpower`) or Intel (`coretemp`) CPUs
 - Python 3.10+ (standard library `curses`, `ctypes`, `threading`; config file loading uses `tomllib` on Python 3.11+)
 - `psutil` (the only non-stdlib Python dependency)
 - A UTF-8 terminal font with Unicode box-drawing and Braille glyphs (such as Cascadia Mono or JetBrains Mono), or pass `--ascii` for plain ASCII output
@@ -55,6 +56,8 @@ ssh -t user@host rigtop
 
 ```text
 rigtop --layout auto          # auto, stack, table, grid3, grid2
+rigtop --only gpus            # show only named sections (ram,gpus,cpu,summary,storage,gpu_procs)
+rigtop --hide ram,cpu         # hide specific sections (layout reflows automatically)
 rigtop --gpu-processes        # start with the bottom GPU process dock open
 rigtop --processes            # start with the full system process table
 rigtop --hide-peers           # hide dimmed NVLink/P2P partner-GPU rows
@@ -71,9 +74,15 @@ rigtop --once --width 115 --height 40   # print a single plain-text snapshot and
 
 ### Vertical Monitor Layout (`108x105`)
 
-On tall terminals (or single-GPU hosts), `auto` switches to 7-row rounded cards with `GPU`, `VRAM`, and `PWR` as the only lanes on the left, rendered with full-height `█▌` block bars separated by a blank row and matching block bars under `CORE` and `VRAM`. `UUID` sits in the top border, and the middle pane stays tightened to `23` columns (bold `Core Clock` and `Memory Clock` on separate lines, `Fan` with `0 rpm` preserved, `RX/TX` with consistent `M/s` or `GB/s` units, and `MC` paired with `Enc/Dec`) so the bars take the extra horizontal width. Below the CPU grid, `RIG AVERAGES & OUTLIERS` packs into 2 columns with progressive ruled sections (totals, thermal spread, session peaks, and rig status) next to a persistent `GPU PROCESSES` box that stretches flush to the footer.
+On tall terminals (or single-GPU hosts), `auto` switches to 7-row rounded cards with `GPU`, `VRAM`, and `PWR` as the only lanes on the left, rendered with full-height `█▌` block bars separated by a blank row and matching block bars under `CORE` and `VRAM`. `UUID` sits in the top border, and the middle pane stays tightened to `23` columns (bold `Core Clock` and `Memory Clock` on separate lines, `Fan` with `0 rpm` preserved, `RX/TX` with consistent `M/s` or `GB/s` units, and `MC` paired with `Enc/Dec`) so the bars take the extra horizontal width. Below the CPU grid, the left column stacks `RIG AVERAGES & OUTLIERS` (the 8 core fleet metrics) over `STORAGE & NETWORK` (aggregate physical disk space, fullest mount, `NVMe max` temp, physical disk read/write throughput with session peaks, active physical NIC RX/TX, negotiated link speed and RX saturation %, TX peak, and NIC error/drop counters), paired beside a persistent `GPU PROCESSES` box that stretches flush to the footer.
 
 ![RigTop tall vertical monitor layout (simulated load, 108x105)](assets/rigtop-portrait.png)
+
+### Customizable Panels Menu (`v`)
+
+Press `v` to open the centered `RIGTOP PANELS` checklist and toggle any of the 6 sections (`System RAM, Swap & DIMMs`, `GPUs`, `CPU & Threads`, `Rig Averages & Outliers`, `Storage & Network`, `GPU Processes`) on or off live with `1`-`6` or `Space`. Press `a` (or `0`) to restore all panels, `Shift+S` to save your defaults to `~/.config/rigtop/config.toml`, or launch directly with `--only` / `--hide` (for example `rigtop --only gpus`). The layout reflows automatically whenever panels are hidden: hiding RAM/CPU gives GPU cards more vertical height (`--only gpus` expands 9 GPUs on a `115x40` terminal from 2-row to 3-row bands), and hiding `GPU Processes` places `RIG AVERAGES & OUTLIERS` and `STORAGE & NETWORK` side by side.
+
+![RigTop panels toggle menu (simulated load, 115x40)](assets/rigtop-panels.png)
 
 ### Per-GPU History Chart Grid (`h` / `m`)
 
@@ -103,7 +112,10 @@ Press `g` (or `Shift+G`) to open or expand the full-width, `nvidia-smi`-style GP
 - **NVML throttle badges & power coloring:** Reads `nvmlDeviceGetCurrentClocksEventReasons` (with fallback to `nvmlDeviceGetCurrentClocksThrottleReasons`) and displays `PWR`, `THM`, `HWS`, `HWT`, or `HWP` badges when a GPU is actively throttled, ignoring idle, application-clock, and display bits. GPU power bars and readouts turn amber at `94-100%` of cap and red only when strictly above `100%`.
 - **System RAM, ECC, and DIMMs:** Fixed-height 3-box header (never jumps when opening processes) with centered `■` legend swatches separated cleanly from the 3-segment stacked bar (`Used` / `Cache & reclaimable` / `Free`), consistent `GB` formatting with a single space (`1024^3` binary base across RAM, swap, and VRAM), world-readable EDAC `ECC CE/UE` badge (`/sys/devices/system/edac/mc/mc*`), dedicated `SWAP` gauge, and `jc42` / `spd5118` DIMM temperature display supporting 0 to 8+ sensors. Retries transient SMBus reads once (`15 ms`) and holds the previous value for up to 2 ticks with a `~` marker during BMC bus contention.
 - **CPU telemetry:** Single `/proc/stat` snapshot per interval via `psutil.cpu_times(percpu=True)` giving per-thread load, aggregate `usr` / `sys` / `iow` breakdown, average/peak GHz, `1m / 5m / 15m` load averages, uptime, and `k10temp` / `zenpower` / `coretemp` primary plus hottest CCD temperature (for example, showing `Tccd5` whenever a die is hotter than `Tctl`).
-- **Rig averages, outliers & persistent GPU processes:** Shows `GPU avg`, `VRAM used`, `CPU load`, `RAM used`, `Core max` (`#GPU`), `VRAM max` (`#GPU`), `CPU temp` (CCD tag), and `Power / cap` as clean numbers without inline dotted sparklines. On compact windows it folds into a 4x2 strip; on `>= 96`-column windows with 6+ rows remaining at the bottom, it switches to a 2-column box on the left (progressively adding `VRAM use`/`free`, `Hot max`/`Fan max`, `Core`/`VRAM` averages and `span`, `MC avg`/`max`, `Peak Core`/`VRAM`/`pwr`, `Pwr head`, `Throttled`, `Fans 0 rpm`, aggregate `PCIe RX`/`TX`, `Uptime`, and `GPUs busy` with zero blank padding) paired beside a persistent `GPU PROCESSES` list extending flush to the footer.
+- **Multi-vendor GPU & CPU support:** NVIDIA GPUs use `ctypes` NVML plus optional rootless `libnvidia-api.so.1` for GeForce VRAM junction and hotspot temps. AMD (`amdgpu`/`radeon`) and Intel (`xe`/`i915`) GPUs are discovered automatically via rootless Linux DRM `sysfs`, `hwmon`, and `/proc/<pid>/fdinfo` (including AMD `edge`/`junction`/`mem` sensors, Intel `energy1_input` microjoule wattage, and mixed-vendor rigs). CPUs support both AMD (`k10temp`/`zenpower` Tctl + hottest CCD) and Intel (`coretemp` package + hottest core, formatted compactly as `C3`).
+- **Storage & Network panel:** Aggregates physical whole-disk read/write throughput from `/proc/diskstats` (filtering out partitions, loop, ram, dm, and zram devices) with session peaks, deduplicated physical mount space (`Disk used`/`free` and `Fullest` mount %), hottest `hwmon` `nvme` drive temperature (`NVMe max`), and active physical NIC RX/TX rates, negotiated link speed (`NIC link 10G up`), RX link saturation % (amber at `>= 80%`, red at `>= 95%`), TX session peak, and error/drop counters.
+- **Rig averages, outliers & persistent GPU processes:** Keeps `RIG AVERAGES & OUTLIERS` focused on 8 core fleet metrics (`GPU avg`, `VRAM used`, `CPU load`, `RAM used`, `Core max #GPU`, `VRAM max #GPU`, `CPU temp`, and `Power / cap`). On compact windows it folds into a 4x2 strip; on taller `>= 96`-column windows it stacks cleanly above `STORAGE & NETWORK` beside a full-height `GPU PROCESSES` box.
+- **Customizable Panels menu (`v`, `--only`, `--hide`):** Toggle any of the 6 dashboard sections live via the `v` checklist modal (`1`-`6`, `Space`, `a` show all, `Shift+S` save) or at launch via `--only` / `--hide`. Remaining panels automatically expand into reclaimed space.
 - **On-demand per-GPU history chart grid (`h` / `m`):** Off by default. Toggling `h` opens a responsive square-ish chart grid across all GPUs with Y-axis ticks, warning guides (`84°` VRAM, `70°` core, `90%` VRAM, `95%` power), 12-32 vertical Braille levels, `lo / avg / hi` stats, raw live `W` / `MHz` values, and 9 metrics (`Load`, `VRAM`, `MC%`, `VRAM°`, `Core°`, `Power`, `Core MHz`, `Mem MHz`, `Fan`).
 - **Non-blocking UI & lazy `/proc` scanning:** A daemon thread handles concurrent NVML/NvAPI/host polling so scrolling, filtering, and resizing stay responsive with no sampling stall. Only active GPU PIDs are read from `/proc` while on the main dashboard; full `/proc` scans run only when the full process table (`p`) is open. Per-process utilization tracks NVML's own microsecond timestamp so idle GPU processes report `0%` instead of blanks or dashes, reserving dashes strictly for NVML query failures.
 
@@ -116,6 +128,7 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | Key | Action |
 | --- | --- |
 | `l` | Cycle GPU layout (`Auto`, `Expanded`, `Compact`, `3x3 Grid`, `2-Col`) |
+| `v` | Open Panels visibility checklist (`1`-`6` / `Space` toggle, `a` show all, `S` save) |
 | `h` | Toggle scrollable per-GPU history chart grid (off by default) |
 | `m` / `H` | Cycle history chart metric (`Load`, `VRAM`, `MC%`, `VRAM°`, `Core°`, `Power`, `Core MHz`, `Mem MHz`, `Fan`) |
 | `g` / `G` (`Shift+G`) | Toggle or expand bottom GPU process dock (`g` sorts by GPU/card inside `p`) |
@@ -127,14 +140,14 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | `t` | Toggle GHz readout inside narrow CPU thread cells |
 | `e` / `f` | Hide or show `[peer]` rows / filter GPU processes to focused GPU |
 | `Space` | Pause or resume live telemetry updates |
-| `R` (`Shift+R`) | Reset session peak VRAM temperature and power |
-| `S` (`Shift+S`) | Save current preferences (including chart toggle and metric) to `~/.config/rigtop/config.toml` |
+| `R` (`Shift+R`) | Reset session peak VRAM temperature, GPU power, and Storage/Network I/O peaks |
+| `S` (`Shift+S`) | Save current preferences (including hidden panels, chart toggle, and metric) to `~/.config/rigtop/config.toml` |
 | `a` `c` `m` `v` `g` `P` | Sort process table (Auto, CPU, RAM, VRAM, GPU/card, PID ascending) |
 | `r` | Reverse active process sort direction |
 | `x` | Toggle full redacted `/proc/<pid>/cmdline` in process views |
 | `/` | Filter processes by name, command line, user, or PID |
 | `Up`/`Dn`, `PgUp`/`PgDn`, `Home`/`End` | Scroll active list, chart grid, persistent GPU processes box (when all GPUs fit), or overflowing GPU rows |
-| `Esc` | Step back one layer (edit -> help -> processes -> dock -> charts -> focus) |
+| `Esc` | Step back one layer (edit -> panels -> help -> processes -> dock -> charts -> focus) |
 | `q` | Quit |
 
 ---
@@ -147,6 +160,7 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | GPU core / CPU | `< 55°C` | `55-69°C` | - | `70-81°C` | `>= 82°C` |
 | GPU hotspot | `< 65°C` | `65-79°C` | - | `80-91°C` | `>= 92°C` |
 | DIMM | `< 45°C` | `45-54°C` | - | `55-64°C` | `>= 65°C` |
+| NVMe | `< 50°C` | `50-61°C` | `62-69°C` | `70-74°C` | `>= 75°C` |
 
 ---
 
@@ -156,19 +170,21 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | --- | --- |
 | `rigtop` | CLI entrypoint, `curses` palette, mouse/key handling, flicker-free rendering, and background sampler thread |
 | `gpu.py` | Read-only `ctypes` NVML collector (concurrent per-GPU polling, throttle flags, NVLink peer PCI mapping, process utilization) |
+| `gpu_drm.py` | Rootless Linux DRM `sysfs`/`hwmon`/`fdinfo` collector for AMD (`amdgpu`/`radeon`) and Intel (`xe`/`i915`) GPUs |
 | `thermals.py` | Optional read-only `libnvidia-api.so.1` primary memory and hotspot thermal channel reader |
-| `host.py` | Linux CPU (`cpu_times` single-read breakdown), CCD temps, RAM/swap, EDAC ECC, `jc42`/`spd5118` retry/stale cache, and redacted `/proc` scanner |
+| `host.py` | Linux CPU (`cpu_times` single-read breakdown), AMD/Intel temps, RAM/swap, EDAC ECC, `jc42`/`spd5118` retry/stale cache, physical disk/NVMe/NIC telemetry, and redacted `/proc` scanner |
 | `widgets.py` | Pure rendering primitives (Unicode/ASCII glyph sets, centerline and `block_meter` bars, legend swatches, stacked bars, Bresenham Braille traces, boxes with optional bottom labels, thermal tones) |
-| `state.py` | View state, 300-sample ring buffers, session peaks, transient toasts, and TOML config persistence |
+| `state.py` | View state, panel visibility set (`--only`/`--hide`), 300-sample ring buffers, session & I/O peaks, transient toasts, and TOML config persistence |
 | `gpu_view.py` | GPU renderers (1-GPU-per-row auto-scaling bands, 7-row boxed cards, compact table, optional `grid3`/`grid2`, thermal pill block, scrollable per-GPU history chart grid) |
-| `layout.py` | Top-level responsive frame composer (banner, RAM/swap/DIMM band, CPU grid, adaptive 2-column summary box, persistent and expanded GPU process docks, process table, help modal) |
-| `tests/test_rigtop.py` | Unit tests covering `cmdline` redaction, peer tagging, NVML helpers, widgets, `GB` formatting, `> 100%` power threshold, NVLink labels, chart grid, config round-trip, and a 3,200+ frame resize matrix |
+| `layout.py` | Top-level responsive frame composer (banner, RAM/swap/DIMM band, CPU grid, Core-8 summary box, Storage & Network box, persistent and expanded GPU process docks, process table, Panels and help modals) |
+| `tests/test_rigtop.py` | 29 unit tests covering `cmdline` redaction, peer tagging, NVML & AMD/Intel DRM collectors, disk/NIC aggregation, Panels menu & reflow, `GB` formatting, `> 100%` power threshold, NVLink labels, chart grid, config round-trip, and a 3,900+ frame resize matrix |
 
 ---
 
 ## Sensor & Privacy Notes
 
 - **NvAPI VRAM temperatures:** Standard NVML (`NVML_FI_DEV_MEMORY_TEMP`) is queried first. On consumer GeForce cards where NVML returns no reading, `thermals.py` calls undocumented, read-only `nvapi_QueryInterface` thermal channel IDs in `libnvidia-api.so.1` (matching community implementations such as [LACT](https://github.com/ilya-zlobintsev/LACT/blob/master/lact-daemon/src/server/gpu_controller/nvidia/nvapi.rs) and [Oryn](https://github.com/rusty725/oryn/blob/main/src/nvapi.rs)). Checked against GA102 BAR0 `0x0000E2A8` junction reads on RTX 3090 under load (exact degree match on driver 595.112.07), and tested on RTX 5060 Ti for memory temperature readings. Cards without an exposed memory temperature sensor (such as GDDR6 RTX 3060) leave VRAM temperature blank rather than substituting core temperature. Ambiguous multi-domain PCI bus matches are dropped, and `--nvml-only` disables `libnvidia-api.so.1` completely.
+- **AMD & Intel GPU support (community testing welcome):** `gpu_drm.py` reads standard Linux DRM `sysfs`, `hwmon`, and `/proc/<pid>/fdinfo` interfaces for `amdgpu`, `radeon`, `xe`, and `i915`, and is covered by synthetic fixture tests in `tests/test_rigtop.py`. Because my own multi-GPU boxes are NVIDIA-based, real-hardware validation on AMD (RDNA / CDNA) and Intel (Arc / Battlemage) Linux rigs is welcome via issues or PRs.
 - **Process argument redaction:** Flags such as `--api-key`, `--apikey`, `--token`, `--access-token`, `--hf-token`, `--password`, `--passwd`, `--secret`, `--auth`, and `*_KEY=...` / `*_TOKEN=...` / `*_SECRET=...` / `*_PASSWORD=...` assignments are replaced with `[redacted]` before display.
 - **Physical DIMM count:** Some server boards expose only a subset of installed RDIMMs to Linux `jc42` over SMBus (with the rest behind a BMC or mux). If you want the header to show `DIMMS (4/8)` instead of `DIMMS (4)`, add `expected_dimms = 8` to `~/.config/rigtop/config.toml`.
 

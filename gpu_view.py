@@ -26,9 +26,10 @@ from widgets import (
 
 def short_gpu_name(name, compact=False):
     text = (name or "GPU").removeprefix("NVIDIA ").removeprefix("GeForce ")
-    text = text.replace(" Workstation Edition", "").replace(" Ti", "Ti")
+    text = text.removeprefix("AMD ").removeprefix("Intel ")
+    text = text.replace(" Workstation Edition", "").replace(" Graphics", "").replace(" Ti", "Ti")
     if compact:
-        text = text.removeprefix("RTX ").removeprefix("GTX ")
+        text = text.removeprefix("RTX ").removeprefix("GTX ").removeprefix("Radeon ")
     return text
 
 
@@ -303,10 +304,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         mr2 = row(("VRAM ", m_tone)) + meter(fill_p, bar_w, m_tone, g) + row((m_sfx.ljust(sfx_w), m_tone))
         mid_rows.append(mr2)
 
-        meta = row((f"{clk:>10} MHz", "plain"), (f"   MC {mc_s:>4}", "dim"), (f"   PCIe {link:<4}", "dim"),
-                   (f"   {rx_tx:>13}", "dim"))
-        if mid_w >= 76:
-            meta += row((f"   E/D {ed_s:<5}", "dim"))
+        meta = row((f"{clk:>10} MHz", "plain"), (f"   MC {mc_s:>4}", "dim"), (f"   PCIe {link:<4}", "dim"))
         if row_h == 3:
             if detail:
                 mid_rows.append(row((f"{bus}   UUID {uid}   Src ", "dim"), (src, "gold" if card.get("source") else "dim"),
@@ -314,8 +312,16 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
             else:
                 pwr_col = f"{number(watts, 0, '', g):>3}/{number(limit, 0, '', g):<3}W ({number(w_pct, 0, '%', g):>4})"
                 mr3 = row(("PWR ", p_tone), (pwr_col + "   ", p_tone)) + meta
+                if len(plain(mr3)) + 3 + 13 <= mid_w:
+                    mr3 += row((f"   {rx_tx:>13}", "dim"))
+                if len(plain(mr3)) + 3 + len(f"E/D {ed_s:<5}") <= mid_w:
+                    mr3 += row((f"   E/D {ed_s:<5}", "dim"))
                 mid_rows.append(mr3)
         else:
+            if len(plain(meta)) + 3 + 13 <= mid_w:
+                meta += row((f"   {rx_tx:>13}", "dim"))
+            if len(plain(meta)) + 3 + len(f"E/D {ed_s:<5}") <= mid_w:
+                meta += row((f"   E/D {ed_s:<5}", "dim"))
             mr3 = row(("PWR  ", p_tone)) + meter(w_pct, bar_w, p_tone, g) + row((p_sfx.ljust(sfx_w), p_tone))
             mid_rows.append(mr3)
             if detail:
@@ -692,7 +698,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
     focused_card = state.focused_card()
     n = len(cards)
     if mode == "empty":
-        return [fit(row((" No NVIDIA GPUs detected", "amber")), w)]
+        return [fit(row((" No GPUs detected", "amber")), w)]
 
     if mode == "table":
         can_gap = max_h >= 2 * n and not state.view.processes
@@ -965,7 +971,7 @@ def render_gpu_history_grid(state, w, max_h, y_start, g):
 
     if n == 0:
         tl = row((f" GPU HISTORY {g.dot} {mlabel} ", "mint_bold"))
-        return box(tl, row((" h: close ", "dim")), [row((" No NVIDIA GPUs detected", "amber"))], w, "border", g)
+        return box(tl, row((" h: close ", "dim")), [row((" No GPUs detected", "amber"))], w, "border", g)
 
     if n == 1 or inner_w < 50:
         cols = 1
