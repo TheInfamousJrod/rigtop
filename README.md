@@ -32,6 +32,20 @@ RigTop checks NVML's standard memory temperature field first. When that comes ba
 
 ## Quick Start
 
+### Ubuntu / Debian (`apt` with automatic updates)
+
+Add the signed APT repository once and install `rigtop`:
+
+```bash
+curl -fsSL https://theinfamousjrod.github.io/rigtop/rigtop.gpg | sudo tee /usr/share/keyrings/rigtop.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/rigtop.gpg] https://theinfamousjrod.github.io/rigtop stable main" | sudo tee /etc/apt/sources.list.d/rigtop.list >/dev/null
+sudo apt update && sudo apt install rigtop
+```
+
+Future releases update automatically whenever you run `sudo apt update && sudo apt upgrade`.
+
+### From Source (Any Linux Distro)
+
 ```bash
 git clone https://github.com/TheInfamousJrod/rigtop.git
 cd rigtop
@@ -45,6 +59,8 @@ Optional symlink onto your `PATH`:
 mkdir -p ~/.local/bin
 ln -s "$(pwd)/rigtop" ~/.local/bin/rigtop
 ```
+
+To update a source install later, run `git pull` inside the cloned directory.
 
 Run directly over SSH:
 
@@ -178,6 +194,7 @@ Press `?` inside RigTop for a centered help modal listing every binding.
 | `gpu_view.py` | GPU renderers (1-GPU-per-row auto-scaling bands, 7-row boxed cards, compact table, optional `grid3`/`grid2`, thermal pill block, scrollable per-GPU history chart grid) |
 | `layout.py` | Top-level responsive frame composer (banner, RAM/swap/DIMM band, CPU grid, Core-8 summary box, Storage & Network box, persistent and expanded GPU process docks, process table, Panels and help modals) |
 | `tests/test_rigtop.py` | 29 unit tests covering `cmdline` redaction, peer tagging, NVML & AMD/Intel DRM collectors, disk/NIC aggregation, Panels menu & reflow, `GB` formatting, `> 100%` power threshold, NVLink labels, chart grid, config round-trip, and a 3,900+ frame resize matrix |
+| `packaging/build-deb.sh` | Reproducible `Architecture: all` Debian package builder (`dpkg-deb`) used by `.github/workflows/release-apt.yml` to publish `.deb` releases and the signed GitHub Pages APT repo |
 
 ---
 

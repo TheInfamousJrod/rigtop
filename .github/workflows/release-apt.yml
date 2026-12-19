@@ -1,0 +1,165 @@
+name: Release .deb and APT Repository
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Debian package version (e.g. 1.0.0; defaults to git tag or 0.0.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            LATEST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0')"
+            VER="${LATEST_TAG#v}"
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Install packaging and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg python3-psutil
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build Debian package
+        run: |
+          bash packaging/build-deb.sh "${{ steps.ver.outputs.version }}" dist
+          dpkg-deb --info "dist/rigtop_${{ steps.ver.outputs.version }}_all.deb"
+          dpkg-deb --contents "dist/rigtop_${{ steps.ver.outputs.version }}_all.deb"
+          (cd dist && sha256sum "rigtop_${{ steps.ver.outputs.version }}_all.deb" > SHA256SUMS)
+
+      - name: Smoke-test .deb installation
+        run: |
+          sudo apt-get install -y "./dist/rigtop_${{ steps.ver.outputs.version }}_all.deb"
+          which rigtop
+          rigtop --once --width 115 --height 40 | head -n 5
+
+      - name: Publish signed APT repository to gh-pages
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
+            echo "APT_GPG_PRIVATE_KEY secret is not configured." >&2
+            exit 1
+          fi
+
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [[ -z "$FPR" ]]; then
+            echo "Failed to read GPG secret key fingerprint." >&2
+            exit 1
+          fi
+
+          PAGES_DIR="$(mktemp -d)"
+          git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$PAGES_DIR"
+          cd "$PAGES_DIR"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages:gh-pages
+            git checkout gh-pages
+          else
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p pool/main/r/rigtop
+          cp "${GITHUB_WORKSPACE}/dist/rigtop_${{ steps.ver.outputs.version }}_all.deb" pool/main/r/rigtop/
+
+          gpg --batch --yes --export "$FPR" > rigtop.gpg
+          touch .nojekyll
+
+          for arch in all amd64 arm64; do
+            mkdir -p "dists/stable/main/binary-${arch}"
+            dpkg-scanpackages --multiversion pool /dev/null > "dists/stable/main/binary-${arch}/Packages"
+            gzip -9c "dists/stable/main/binary-${arch}/Packages" > "dists/stable/main/binary-${arch}/Packages.gz"
+          done
+
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="RigTop" \
+            -o APT::FTPArchive::Release::Label="RigTop" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Codename="stable" \
+            -o APT::FTPArchive::Release::Architectures="all amd64 arm64" \
+            -o APT::FTPArchive::Release::Components="main" \
+            release dists/stable > dists/stable/Release
+
+          gpg --batch --yes --local-user "$FPR" --armor --detach-sign --output dists/stable/Release.gpg dists/stable/Release
+          gpg --batch --yes --local-user "$FPR" --clearsign --output dists/stable/InRelease dists/stable/Release
+
+          cat > index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>RigTop APT Repository</title>
+            <style>
+              body { font-family: system-ui, sans-serif; max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; background: #101318; color: #d0d6de; line-height: 1.6; }
+              a { color: #5fd7ff; }
+              pre { background: #181d25; padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid #2b3240; }
+              code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+            </style>
+          </head>
+          <body>
+            <h1>RigTop APT Repository</h1>
+            <p>Install RigTop on Ubuntu or Debian and receive automatic updates via <code>sudo apt update &amp;&amp; sudo apt upgrade</code>:</p>
+            <pre><code>curl -fsSL https://theinfamousjrod.github.io/rigtop/rigtop.gpg | sudo tee /usr/share/keyrings/rigtop.gpg &gt;/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/rigtop.gpg] https://theinfamousjrod.github.io/rigtop stable main" | sudo tee /etc/apt/sources.list.d/rigtop.list &gt;/dev/null
+          sudo apt update &amp;&amp; sudo apt install rigtop</code></pre>
+            <p>Project home: <a href="https://github.com/TheInfamousJrod/rigtop">github.com/TheInfamousJrod/rigtop</a></p>
+          </body>
+          </html>
+          HTML
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish RigTop ${{ steps.ver.outputs.version }} to APT repository"
+            git push origin gh-pages
+          fi
+
+      - name: Create or update GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          DEB="dist/rigtop_${{ steps.ver.outputs.version }}_all.deb"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB" dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" "$DEB" dist/SHA256SUMS \
+              --title "RigTop ${TAG}" \
+              --generate-notes
+          fi
