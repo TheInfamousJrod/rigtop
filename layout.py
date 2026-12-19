@@ -916,9 +916,9 @@ def render_footer(state, w, g):
         items = [("p", "close"), ("a/c/m/v/g/P", "sort"), ("r", "rev"), ("x", "cmd"), ("/", "find"), ("?", "help"), ("q", "quit")]
     elif v.charts:
         mlabel = GRAPHS[v.graph % len(GRAPHS)][1].replace("°", g.deg)
-        items = [("h", "close"), ("m", f"metric:{mlabel}"), ("Up/Dn", "scroll"), ("0-8", "focus"), ("v", "panels"), ("g", "GPU procs"), ("p", "procs"), ("?", "help"), ("q", "quit")]
+        items = [("h", "close"), ("m", f"metric:{mlabel}"), ("Up/Dn", "scroll"), ("0-8", "focus"), ("v", "panels"), ("g", "GPU procs"), ("p", "SYS processes"), ("?", "help"), ("q", "quit")]
     elif v.gpu_list:
-        items = [("g", "close"), ("l", "layout"), ("v", "panels"), ("e", "peers"), ("f", "only#"), ("x", "cmd"), ("p", "procs"), ("?", "help"), ("q", "quit")]
+        items = [("g", "close"), ("l", "layout"), ("v", "panels"), ("e", "peers"), ("f", "only#"), ("x", "cmd"), ("p", "SYS processes"), ("?", "help"), ("q", "quit")]
     else:
         pc = state.host.get("proc_count", len(state.host["processes"]))
         items = [
@@ -926,7 +926,7 @@ def render_footer(state, w, g):
             ("v", "panels"),
             ("h", "charts"),
             ("g", "GPU procs"),
-            ("p", f"procs({pc})" if w >= 100 else "procs"),
+            ("p", f"SYS processes({pc})" if w >= 122 else "SYS processes"),
             ("0-8", "focus"),
             ("i", "info"),
             ("Space", "pause"),
@@ -937,7 +937,7 @@ def render_footer(state, w, g):
     spans = [(" ", "keys")]
     for key, label in items:
         chunk = f"{key} {label}  "
-        if len(plain(spans)) + len(chunk) > w - 2:
+        if len(plain(spans)) + len(chunk.rstrip()) > w - 1:
             break
         spans.append((key, "keycap"))
         spans.append((f" {label}  ", "keys"))
