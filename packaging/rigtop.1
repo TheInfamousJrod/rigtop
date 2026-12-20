@@ -1,0 +1,71 @@
+.TH RIGTOP 1 "December 2026" "rigtop 1.1.0" "User Commands"
+.SH NAME
+rigtop \- single-screen, read-only Linux terminal monitor for multi-GPU rigs
+.SH SYNOPSIS
+.B rigtop
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B rigtop
+combines nvtop-style per-GPU telemetry (including rootless GeForce GDDR6X/GDDR7
+VRAM junction temperatures via libnvidia-api.so.1, NVLink peer pairing, and
+AMD/Intel DRM sysfs/hwmon/fdinfo support) with CPU thread load, system RAM,
+SWAP, EDAC ECC, DIMM temperatures, Storage & Network saturation, and GPU/system
+process views in one SSH session with no root privileges required.
+.SH OPTIONS
+.TP
+.B \-V, \-\-version
+Show version and exit.
+.TP
+.B \-\-once
+Print a single plain-text snapshot (with primed Disk/Net deltas) and exit.
+.TP
+.B \-\-json
+Print a single structured JSON telemetry snapshot and exit.
+.TP
+.B \-\-jsonl
+Stream newline-delimited JSON snapshots (use with \fB\-\-count\fR and \fB\-\-interval\fR).
+.TP
+.B \-\-diagnose
+Print sanitized driver/sensor/DRM diagnostic JSON for hardware bug reports.
+.TP
+.B \-\-check\-update
+Explicitly query GitHub Releases to check for a newer version and exit.
+.TP
+.B \-\-layout \fIMODE\fR
+Initial GPU layout: auto, stack, table, grid3, or grid2.
+.TP
+.B \-\-theme \fITHEME\fR
+Color theme: dark (default), transparent, light, or cvd (colorblind-friendly).
+.TP
+.B \-\-transparent
+Alias for \fB\-\-theme transparent\fR.
+.TP
+.B \-\-only \fILIST\fR / \-\-hide \fILIST\fR
+Comma-separated panels (ram, gpus, cpu, summary, storage, gpu_procs).
+.TP
+.B \-\-no\-mouse
+Disable curses mouse capture so terminal drag-selection works normally over SSH.
+.TP
+.B \-\-no\-igpu
+Hide integrated AMD/Intel GPUs.
+.TP
+.B \-\-ascii / \-\-no\-color
+Use plain ASCII glyphs or disable colors (also honors NO_COLOR).
+.TP
+.B \-\-nvml\-only
+Skip optional libnvidia-api.so.1 memory/hotspot thermal channels.
+.TP
+.B \-\-interval \fISEC\fR
+Refresh cadence between 0.5 and 30 seconds (default 1.0).
+.SH INTERACTIVE KEYS
+Press \fB?\fR inside RigTop for the full keybinding list, \fBv\fR for the
+Panels toggle menu, \fBh\fR/\fBm\fR for history charts, \fBg\fR for GPU
+processes, \fBp\fR for SYS processes, \fBt\fR to cycle color themes,
+\fBu\fR to check GitHub Releases for updates (opt-in), \fBShift+T\fR to
+toggle GHz in narrow CPU thread cells, \fBShift+S\fR to save preferences,
+and \fBq\fR to quit.
+.SH FILES
+.I ~/.config/rigtop/config.toml
+(or \fI$XDG_CONFIG_HOME/rigtop/config.toml\fR).
+.SH SEE ALSO
+https://github.com/TheInfamousJrod/rigtop

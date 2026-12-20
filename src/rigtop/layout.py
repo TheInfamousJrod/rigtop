@@ -1,11 +1,12 @@
-"""Responsive terminal dashboard composer: banner, RAM, GPUs, CPU, 8-stat summary, procs."""
+"""Top-level responsive dashboard frame composer."""
 
 from math import ceil
+import time
 
-from gpu_view import render_gpu_history_grid, render_gpu_section, resolve_gpu_layout
-from host import combined_processes
-from state import GRAPHS, LAYOUT_LABELS, SECTIONS, SORT
-from widgets import (
+from .gpu_view import render_gpu_history_grid, render_gpu_section
+from .host import combined_processes
+from .state import GRAPHS, LAYOUT_LABELS, SECTIONS, SORT
+from .widgets import (
     GIB,
     MIB,
     UNICODE,
@@ -15,28 +16,30 @@ from widgets import (
     bps_str,
     cap_str,
     clip_text,
+    compact_int,
     fit,
     gib,
     hbox,
     meter,
-    multi_trace,
     number,
     overlay_centered,
     plain,
     pressure_tone,
-    rate,
     row,
     size,
     span_ids,
     split_widths,
     stacked_bar,
     temp_tone,
+    text_width,
     uptime_str,
 )
 
 
 def short_cpu_name(model):
-    text = model.removeprefix("AMD Ryzen ").removeprefix("Intel(R) Core(TM) ")
+    text = model or "CPU"
+    for prefix in ("AMD Ryzen ", "AMD ", "Intel "):
+        text = text.removeprefix(prefix)
     text = text.replace(" Processor", "").replace("(R)", "").replace("(TM)", "")
     return " ".join(text.split())
 
@@ -51,8 +54,10 @@ def _dimm_labels(dimms):
 def render_banner(state, w, g):
     cards = state.cards
     host = state.host
-    left = row((" RIGTOP ", "brand"), (" " + state.hostname[:14], "bold"))
-    if state.note:
+    left = row((" RIGTOP ", "brand"), (" " + clip_text(state.hostname, 14, g), "bold"))
+
+    # Never replace fleet telemetry with non-fatal notes like "NvAPI unavailable".
+    if state.note and not cards:
         left += row((f" {g.v} ", "border"), (state.note, "amber"))
     else:
         n = len(cards)
@@ -66,37 +71,50 @@ def render_banner(state, w, g):
         left += row((f" {g.v} ", "border"), (f"{n} GPUs", "mint"))
         if n and w >= 100:
             left += row((f" ({active}/{n} busy)", "dim"))
-        if len(watts) == n and watts:
+        if watts:
             tot_w = sum(watts)
-            if len(limits) == n and sum(limits) and w >= 108:
+            if len(limits) == len(watts) and sum(limits) and w >= 108:
                 w_pct = 100.0 * tot_w / sum(limits)
-                left += row(("  ", "plain"), (f"{tot_w:.0f}", pressure_tone(w_pct, "bold", 90, 100, strict_crit=True)),
-                            (f"/{sum(limits):.0f}W", "dim"))
+                left += row(("  ", "plain"), (f"{number(tot_w, 0, '', g)}", pressure_tone(w_pct, "bold", 90, 100, strict_crit=True)),
+                            (f"/{number(sum(limits), 0, '', g)}W", "dim"))
             else:
-                left += row((f"  {tot_w:.0f}W", "bold"))
+                left += row((f"  {number(tot_w, 0, 'W', g)}", "bold"))
         if n and w >= 72:
-            left += row((f"  VRM {sensors}/{n}", "gold" if sensors else "dim"))
+            left += row((f"  VRAM {sensors}/{n}", "gold" if sensors else "dim"))
             if hot_v is not None:
-                left += row((" ", "plain"), (f"{hot_v['junction']:.0f}{g.deg}", temp_tone(hot_v["junction"], "vram")),
-                            (f"#{hot_v['index']}", "dim"))
-        if n and w >= 136 and hot_c is not None:
-            left += row(("  Core ", "dim"), (f"{hot_c['core']:.0f}{g.deg}", temp_tone(hot_c["core"], "core")),
-                        (f"#{hot_c['index']}", "dim"))
+                left += row((" ", "plain"), (f"{number(hot_v['junction'], 0, g.deg, g)}", temp_tone(hot_v["junction"], "vram", state.thresholds)),
+                            (f" #{hot_v['index']}", "dim"))
+        if n and w >= 138 and hot_c is not None:
+            left += row(("  Core ", "dim"), (f"{number(hot_c['core'], 0, g.deg, g)}", temp_tone(hot_c["core"], "core", state.thresholds)),
+                        (f" #{hot_c['index']}", "dim"))
 
         cpu = short_cpu_name(host["model"])
         up = uptime_str(host.get("uptime"))
-        extra = f" {g.v} {cpu}" + (f"  {up}" if up and w >= 140 else "")
-        right_len = 10 + (10 if state.view.paused else 0)
-        if len(plain(left)) + len(extra) + right_len <= w:
+        extra = f" {g.v} {cpu}" + (f"  {up}" if up and w >= 142 else "")
+        right_est = 10 + (10 if state.view.paused else 0) + (12 if state.sampler_error else 0)
+        if text_width(plain(left)) + text_width(extra) + right_est <= w:
             left += row((f" {g.v} ", "border"), (cpu, "violet"))
-            if up and w >= 140:
+            if up and w >= 142:
                 left += row((f"  {up}", "dim"))
 
     right = []
+    if state.sampler_error:
+        right += row((" ERR ", "badge_crit"), (" ", "plain"))
+    elif not state.view.paused and state.last_sample_ts > 0:
+        age = time.monotonic() - state.last_sample_ts
+        if age > max(4.0, 3.0 * state.interval):
+            right += row((f" STALE {int(age)}s ", "badge_warn"), (" ", "plain"))
+    swap = host.get("swap")
+    if swap and swap.total:
+        sw_pct = 100.0 * swap.used / swap.total
+        if sw_pct >= 90 and w >= 100:
+            right += row((f" SWAP {sw_pct:.0f}% ", "badge_crit"), (" ", "plain"))
+    if state.note and cards and "NvAPI" in state.note and w >= 115:
+        right += row((" NVML ", "dim"), (" ", "plain"))
     if state.view.paused:
         right += row((" PAUSED ", "badge_warn"), (" ", "plain"))
     right += row((f"{state.clock} ", "dim"))
-    return fit(left, max(1, w - len(plain(right)))) + right
+    return fit(left, max(1, w - text_width(plain(right)))) + right
 
 
 def render_memory_band(state, w, g):
@@ -107,9 +125,8 @@ def render_memory_band(state, w, g):
     used_b = max(0, mem.total - mem.available)
     free_b = max(0, mem.free)
     reclaim_b = max(0, mem.available - free_b)
-    cache_b = getattr(mem, "cached", 0) + getattr(mem, "buffers", 0)
     used_pct = 100.0 * used_b / total
-    cache_pct = 100.0 * cache_b / total
+    reclaim_pct = 100.0 * reclaim_b / total
     swap_pct = 100.0 * swap.used / swap.total if swap.total else None
 
     dimms = host["dimms"]
@@ -117,26 +134,26 @@ def render_memory_band(state, w, g):
     ecc = host.get("ecc")
 
     if w < 96:
-        u_txt, t_txt, c_txt = gib(used_b, g), gib(mem.total, g), gib(cache_b, g)
+        u_txt, t_txt, r_txt = gib(used_b, g), gib(mem.total, g), gib(reclaim_b, g)
         a_txt = gib(mem.available, g)
         prefix = row((" RAM ", "brand"), (f" {used_pct:4.1f}% ", pressure_tone(used_pct, "aqua", 85, 95)))
         if w >= 76:
-            suffix = row((f" {u_txt}/{t_txt} GB ", "bold"), (f"C:{c_txt} GB ", "teal"), (f"A:{a_txt} GB ", "dim"))
+            suffix = row((f" {u_txt}/{t_txt} GB ", "bold"), (f"R:{r_txt} GB ", "teal"), (f"A:{a_txt} GB ", "dim"))
         else:
-            suffix = row((f" {u_txt}/{t_txt} GB ", "bold"), (f"C:{c_txt} GB ", "teal"))
-        bar_w = max(2, w - len(plain(prefix)) - len(plain(suffix)))
+            suffix = row((f" {u_txt}/{t_txt} GB ", "bold"), (f"R:{r_txt} GB ", "teal"))
+        bar_w = max(2, w - text_width(plain(prefix)) - text_width(plain(suffix)))
         line1 = fit(prefix + stacked_bar([
             (used_b / total, g.seg_used, pressure_tone(used_pct, "aqua", 85, 95)),
             (reclaim_b / total, g.seg_cache, "teal"),
         ], bar_w, g) + suffix, w)
 
-        sw = row((" Swap ", "dim"), (f"{gib(swap.used, g)}/{gib(swap.total, g)} GB", "blue"), ("  ", "plain"))
+        sw_tone_sm = pressure_tone(swap_pct, "blue", 70, 90)
+        sw = row((" Swap ", "dim"), (f"{gib(swap.used, g)}/{gib(swap.total, g)} GB", sw_tone_sm), ("  ", "plain"))
         if dimms:
             sw += row(("DIMM ", "dim"))
-            for name, val, stale in dimms[:8]:
-                t_str = f"{'~' if stale else ''}{val:.0f}{g.deg}" if val is not None else g.missing
-                short_n = name.split("-")[-1].lstrip("0")
-                sw += row((f"{short_n}:", "dim"), (t_str + " ", temp_tone(val, "dimm")))
+            for name, (_, val, stale) in zip(d_names, dimms[:8]):
+                t_str = f"{'~' if stale else ''}{number(val, 0, g.deg, g)}" if val is not None else g.missing
+                sw += row((f"{name}:", "dim"), (t_str + " ", temp_tone(val, "dimm", state.thresholds)))
         else:
             sw += row(("DIMM: none", "dim"))
         if ecc is not None and w >= 72:
@@ -156,45 +173,43 @@ def render_memory_band(state, w, g):
         ram_right = row((f" ECC {ce}/{ue} ", etone))
     u_tone = pressure_tone(used_pct, "aqua", 85, 95)
     r_inner = ram_w - 2
-    u_s, c_s, a_s = gib(used_b, g), gib(cache_b, g), gib(mem.available, g)
+    u_s, rc_s, f_s, a_s = gib(used_b, g), gib(reclaim_b, g), gib(free_b, g), gib(mem.available, g)
+    # Match the 3 legend swatches strictly to the 3 stacked bar segments (Used, Reclaim, Free).
     legend_candidates = [
         row(
             (f" {g.swatch_used} ", u_tone), ("Used ", "dim"), (f"{u_s} GB", "bold"),
             (f" ({used_pct:.1f}%)", u_tone),
-            (f"   {g.swatch_cache} ", "teal"), ("Cache ", "dim"), (f"{c_s} GB", "teal"),
-            (f" ({cache_pct:.0f}%)", "dim"),
-            (f"   {g.swatch_free} ", "dim"), ("Avail ", "dim"), (f"{a_s} GB", "plain"),
+            (f"   {g.swatch_cache} ", "teal"), ("Reclaim ", "dim"), (f"{rc_s} GB", "teal"),
+            (f" ({reclaim_pct:.1f}%)", "dim"),
+            (f"   {g.swatch_free} ", "dim"), ("Free ", "dim"), (f"{f_s} GB", "plain"),
+            ("   Avail ", "dim"), (f"{a_s} GB", "plain"),
         ),
         row(
             (f" {g.swatch_used} ", u_tone), ("Used ", "dim"), (f"{u_s} GB", "bold"),
             (f" ({used_pct:.1f}%)", u_tone),
-            (f"  {g.swatch_cache} ", "teal"), ("Cache ", "dim"), (f"{c_s} GB", "teal"),
-            (f"  {g.swatch_free} ", "dim"), ("Avail ", "dim"), (f"{a_s} GB", "dim"),
+            (f"  {g.swatch_cache} ", "teal"), ("Reclaim ", "dim"), (f"{rc_s} GB", "teal"),
+            (f"  {g.swatch_free} ", "dim"), ("Free ", "dim"), (f"{f_s} GB", "dim"),
         ),
         row(
             (f" {g.swatch_used} ", u_tone), ("Used ", "dim"), (f"{u_s} GB", "bold"),
             (f" ({used_pct:.1f}%)", u_tone),
-            (f" {g.swatch_cache} ", "teal"), ("Cache ", "dim"), (f"{c_s} GB", "teal"),
-            (f" {g.swatch_free} ", "dim"), ("Avail ", "dim"), (f"{a_s} GB", "dim"),
-        ),
-        row(
-            (f" {g.swatch_used} ", u_tone), ("Used ", "dim"), (f"{u_s} GB", "bold"),
-            (f"  {g.swatch_cache} ", "teal"), ("Cache ", "dim"), (f"{c_s} GB", "teal"),
-            (f"  {g.swatch_free} ", "dim"), ("Avail ", "dim"), (f"{a_s} GB", "dim"),
+            (f"  {g.swatch_cache} ", "teal"), ("Rclm ", "dim"), (f"{rc_s} GB", "teal"),
+            (f"  {g.swatch_free} ", "dim"), ("Free ", "dim"), (f"{f_s} GB", "dim"),
         ),
         row(
             (f" {g.swatch_used}", u_tone), (f" {u_s} GB ({used_pct:.1f}%)", "bold"),
-            (f"  {g.swatch_cache}", "teal"), (f" {c_s} GB", "teal"),
-            (f"  {g.swatch_free}", "dim"), (f" {a_s} GB", "dim"),
+            (f"  {g.swatch_cache}", "teal"), (f" {rc_s} GB", "teal"),
+            (f"  {g.swatch_free}", "dim"), (f" {f_s} GB", "dim"),
         ),
     ]
-    legend = next((cand for cand in legend_candidates if len(plain(cand)) <= r_inner), legend_candidates[-1])
+    legend = next((cand for cand in legend_candidates if text_width(plain(cand)) <= r_inner), legend_candidates[-1])
     ram_bar = row(" ") + stacked_bar([
         (used_b / total, g.seg_used, u_tone),
         (reclaim_b / total, g.seg_cache, "teal"),
     ], max(4, r_inner - 2), g) + row(" ")
     ram_box = box(ram_title, ram_right, [legend, ram_bar], ram_w, "border", g)
 
+    # Keep SWAP amber at >=70% and red at >=90% unconditionally per user preference.
     sw_tone = pressure_tone(swap_pct, "blue", 70, 90)
     sw_title = row((" SWAP ", "blue_bold"))
     sw_right = row((f" {number(swap_pct, 1, '%', g)} ", sw_tone)) if swap.total else row((" off ", "dim"))
@@ -206,7 +221,7 @@ def render_memory_band(state, w, g):
     count_tag = f"{len(dimms)}/{state.expected_dimms}" if state.expected_dimms else str(len(dimms))
     d_title = row((" DIMMS ", "gold_bold"), (f"({count_tag}) ", "dim"))
     valid_d = [val for _, val, _ in dimms if val is not None]
-    d_right = row((f" pk {max(valid_d):.0f}{g.deg} ", temp_tone(max(valid_d), "dimm"))) if valid_d else []
+    d_right = row((f" pk {number(max(valid_d), 0, g.deg, g)} ", temp_tone(max(valid_d), "dimm", state.thresholds))) if valid_d else []
     d_inner = dimm_w - 2
     if not dimms:
         d_body = [row((" No DIMM sensors", "dim")), row((" exposed by kernel", "dim"))]
@@ -216,7 +231,7 @@ def render_memory_band(state, w, g):
         for name, (_, val, stale) in zip(d_names, dimms):
             l1.append((clip_text(name, cw, g).center(cw), "dim"))
             txt = f"{'~' if stale else ''}{val:.1f}{g.deg}" if val is not None else g.missing
-            l2.append((txt.center(cw), temp_tone(val, "dimm")))
+            l2.append((txt.center(cw), temp_tone(val, "dimm", state.thresholds)))
         d_body = [l1, l2]
     else:
         per_row = ceil(len(dimms) / 2)
@@ -225,13 +240,13 @@ def render_memory_band(state, w, g):
         for start in (0, per_row):
             ln = []
             for name, (_, val, stale) in list(zip(d_names, dimms))[start:start + per_row]:
-                t_txt = f"{'~' if stale else ''}{val:.0f}{g.deg}" if val is not None else g.missing
-                short_n = name[-2:]
+                t_txt = f"{'~' if stale else ''}{number(val, 0, g.deg, g)}" if val is not None else g.missing
+                short_n = clip_text(name, 2, g) if len(name) > 2 else name
                 if cw >= 8:
                     ln.append((f"{short_n}:", "dim"))
-                    ln.append((t_txt.ljust(cw - 3), temp_tone(val, "dimm")))
+                    ln.append((t_txt.ljust(cw - len(short_n) - 1), temp_tone(val, "dimm", state.thresholds)))
                 else:
-                    ln.append((t_txt.center(cw), temp_tone(val, "dimm")))
+                    ln.append((t_txt.center(cw), temp_tone(val, "dimm", state.thresholds)))
             d_body.append(ln)
     dimm_box = box(d_title, d_right, d_body, dimm_w, "border", g)
     return hbox([ram_box, swap_box, dimm_box], [ram_w, swap_w, dimm_w], gap=1, total_width=w)
@@ -240,7 +255,7 @@ def render_memory_band(state, w, g):
 def _cpu_header_spans(state, g, compact=False):
     host = state.host
     bd = host.get("breakdown") or {}
-    freqs = host.get("freqs") or []
+    valid_freqs = [f for f in (host.get("freqs") or []) if f is not None and f > 0]
     temps = host["temps"]
     p_lbl, p_val = temps["primary"]
     pk_lbl, pk_val = temps["peak"]
@@ -249,16 +264,16 @@ def _cpu_header_spans(state, g, compact=False):
     left = row((" CPU ", "violet_bold"), (f"{host['cpu']:4.1f}% ", "bold"))
     if not compact and bd:
         left += row((f"usr {bd['user']:.0f}% sys {bd['system']:.0f}% iow {bd['iowait']:.0f}% ", "dim"))
-    if freqs:
-        avg_f = sum(freqs) / len(freqs) / 1000.0
-        max_f = max(freqs) / 1000.0
+    if valid_freqs:
+        avg_f = sum(valid_freqs) / len(valid_freqs) / 1000.0
+        max_f = max(valid_freqs) / 1000.0
         left += row((f"{g.dot} {avg_f:.2f}/{max_f:.2f} GHz ", "blue"))
     if loadavg and not compact:
         left += row((f"{g.dot} load {loadavg[0]:.1f} {loadavg[1]:.1f} {loadavg[2]:.1f} ", "dim"))
 
-    right = row((f" {p_lbl} ", "dim"), (number(p_val, 1, g.deg + "C", g), temp_tone(p_val, "cpu")))
+    right = row((f" {p_lbl} ", "dim"), (number(p_val, 1, g.deg + "C", g), temp_tone(p_val, "cpu", state.thresholds)))
     if pk_val is not None and pk_lbl != p_lbl and (p_val is None or pk_val >= p_val + 0.5 or not compact):
-        right += row((f" {g.dot} {pk_lbl} ", "dim"), (number(pk_val, 1, g.deg, g), temp_tone(pk_val, "cpu")))
+        right += row((f" {g.dot} {pk_lbl} ", "dim"), (number(pk_val, 1, g.deg, g), temp_tone(pk_val, "cpu", state.thresholds)))
     right.append((" ", "plain"))
     return left, right
 
@@ -266,10 +281,10 @@ def _cpu_header_spans(state, g, compact=False):
 def render_cpu_line(state, w, g):
     host = state.host
     left, right = _cpu_header_spans(state, g, compact=w < 105)
-    bw = max(0, w - len(plain(left)) - len(plain(right)) - 2)
+    bw = max(0, w - text_width(plain(left)) - text_width(plain(right)) - 2)
     if bw >= 6:
         return fit(left + row(" ") + meter(host["cpu"], bw, "violet", g) + row(" ") + right, w)
-    gap = max(1, w - len(plain(left)) - len(plain(right)))
+    gap = max(1, w - text_width(plain(left)) - text_width(plain(right)))
     return fit(left + row(" " * gap) + right, w)
 
 
@@ -292,28 +307,50 @@ def render_cpu_section(state, w, budget, g, boxed=True):
         rows = 8
     elif n >= 16 and thread_rows >= 4 and inner >= 76 and n <= 32:
         rows = 4
+    elif n > 32:
+        max_cols = max(1, inner // 11)
+        rows = min(thread_rows, max(1, ceil(n / max_cols)))
     else:
         rows = min(thread_rows, max(1, ceil(n / max(1, inner // 10))))
-    cols = max(1, ceil(n / rows))
+
+    cols = max(1, min(max(1, inner // 9), ceil(n / rows)))
     cw = max(4, inner // cols)
     ghz_mode = state.view.threads_ghz
-    show_both = len(freqs) == n and cw >= 18 and not ghz_mode
+    has_freqs = len(freqs) == n
+    show_both = has_freqs and cw >= 18 and not ghz_mode
+    max_cells = rows * cols
+    truncated = n > max_cells
 
     body = []
-    for start in range(0, n, cols):
+    for r_idx in range(rows):
+        start = r_idx * cols
+        if start >= n:
+            break
         line = []
-        for idx in range(start, min(n, start + cols)):
+        for c_idx in range(cols):
+            idx = start + c_idx
+            if idx >= n:
+                break
+            if truncated and r_idx == rows - 1 and c_idx == cols - 1:
+                more_n = n - idx
+                line.extend(fit([(f" +{more_n} thr", "dim")], cw))
+                break
             load = loads[idx]
-            fq = f"{freqs[idx] / 1000.0:.2f}" if len(freqs) == n else g.missing
-            sep = " " if idx == start else g.v
+            fval = freqs[idx] if has_freqs else None
+            fq = f"{fval / 1000.0:.2f}" if (fval is not None and fval > 0) else g.missing
+            sep = " " if c_idx == 0 else g.v
             if cw < 9:
                 line.append((f"{load:2.0f}%".rjust(cw), "violet"))
                 continue
-            ident = f"{sep} {idx:02d} " if (cw >= 13 and not (show_both and cw == 18)) else f"{sep}{idx:02d} "
+            ident = f"{sep} {idx:02d} " if (cw >= 13 and idx < 100 and not (show_both and cw == 18)) else f"{sep}{idx:02d} "
             val_txt = fq if ghz_mode else f"{load:3.0f}%"
             val_tone = "blue" if ghz_mode else "plain"
             if show_both:
-                clock_txt = f" {fq} GHz " if cw >= 26 else f" {fq} "
+                if cw >= 26:
+                    clock_txt = f" {fq} GHz " if fq != g.missing else f" {fq} "
+                else:
+                    fq_short = f"{fval / 1000.0:.1f}G" if (fval is not None and fval > 0) else g.missing
+                    clock_txt = f" {fq_short} "
             else:
                 clock_txt = " "
             bw = cw - len(ident) - 1 - len(val_txt) - len(clock_txt)
@@ -326,26 +363,24 @@ def render_cpu_section(state, w, budget, g, boxed=True):
 
     if boxed:
         return box(left, right, body, w, "border", g)
-    if w >= 80:
-        return [box_top(left, right, w, "border", g)] + [
-            [(g.v, "border")] + fit(b, w - 2) + [(g.v, "border")] for b in body
-        ]
+    if framed:
+        out = [box_top(left, right, w, "border", g)]
+        for ln in body:
+            out.append([(g.v, "border")] + fit(ln, inner) + [(g.v, "border")])
+        # Keep the bottom edge cleanly closed if budget allows, otherwise end with horizontal rule.
+        if len(out) < budget:
+            out.append(box_bottom(w, "border", g))
+        elif len(out) >= 2:
+            out[-1] = box_bottom(w, "border", g)
+        return out
     return [render_cpu_line(state, w, g)] + body
 
 
 def render_summary_band(state, w, budget, g, once=False):
-    """All 8 rig-wide outlier & average metrics in a 2x4 grid, scaling smoothly with height.
-
-    Top row:    GPU avg | VRAM used | CPU load | RAM used (auto-zoomed scale)
-    Bottom row: Core max (#id) | VRAM max (#id) | CPU temp (CCD) | Power / cap
-    """
-    if budget < 2:
-        return []
+    """Compact 2-to-4-row 4x2 RIG AVERAGES & OUTLIERS strip (numeric, no sparklines)."""
     hist = state.history
     cards = state.cards
     host = state.host
-    times = hist["time"]
-
     hot_c = max((c for c in cards if c.get("core") is not None), key=lambda c: c["core"], default=None)
     hot_v = max((c for c in cards if c.get("junction") is not None), key=lambda c: c["junction"], default=None)
     c_max = hot_c["core"] if hot_c else None
@@ -364,15 +399,14 @@ def render_summary_band(state, w, budget, g, once=False):
     ram_pct = hist["ram"][-1] if hist["ram"] else None
     pwr_pct = hist["watts"][-1] if hist["watts"] else None
 
-    # (label, short_label, value_text, outlier_tag, tone)
     items = [
         ("GPU avg", "GPU", number(gpu_avg, 1, "%", g), "", "mint"),
         ("VRAM used", "VRAM", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", 90, 98)),
         ("CPU load", "CPU", number(cpu_pct, 1, "%", g), "", "violet"),
         ("RAM used", "RAM", number(ram_pct, 1, "%", g), "", pressure_tone(ram_pct, "aqua", 85, 95)),
-        ("Core max", "Core^", number(c_max, 0, g.deg + "C", g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core")),
-        ("VRAM max", "VRM^", number(v_max, 0, g.deg + "C", g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram")),
-        ("CPU temp", f"CPU{g.deg}", number(ct_val, 0, g.deg + "C", g), ct_tag, temp_tone(ct_val, "cpu")),
+        ("Core max", "Core^", number(c_max, 0, g.deg + "C", g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core", state.thresholds)),
+        ("VRAM max", "VRAM^", number(v_max, 0, g.deg + "C", g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram", state.thresholds)),
+        ("CPU temp", f"CPU{g.deg}", number(ct_val, 0, g.deg + "C", g), ct_tag, temp_tone(ct_val, "cpu", state.thresholds)),
         ("Power / cap", "Pwr%", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", 94, 100, strict_crit=True)),
     ]
 
@@ -397,14 +431,10 @@ def render_summary_band(state, w, budget, g, once=False):
     if budget == 2:
         return [fit(b, w) for b in body]
     tl = row((" RIG AVERAGES & OUTLIERS ", "aqua_bold"))
-    if budget >= 4:
-        return [box_top(tl, [], w, "border", g),
-                [(g.v, "border")] + fit(body[0], inner) + [(g.v, "border")],
-                [(g.v, "border")] + fit(body[1], inner) + [(g.v, "border")],
-                box_bottom(w, "border", g)]
     return [box_top(tl, [], w, "border", g),
             [(g.v, "border")] + fit(body[0], inner) + [(g.v, "border")],
-            [(g.v, "border")] + fit(body[1], inner) + [(g.v, "border")]]
+            [(g.v, "border")] + fit(body[1], inner) + [(g.v, "border")],
+            box_bottom(w, "border", g)][:budget]
 
 
 def _format_nic_speed(mbps):
@@ -442,11 +472,11 @@ def render_summary_box_2col(state, w, g):
 
     rows_4 = [
         (("GPU avg", number(gpu_avg, 1, "%", g), "", "mint"),
-         ("Core max", number(c_max, 0, deg_c, g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core"))),
+         ("Core max", number(c_max, 0, deg_c, g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core", state.thresholds))),
         (("VRAM used", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", 90, 98)),
-         ("VRAM max", number(v_max, 0, deg_c, g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram"))),
+         ("VRAM max", number(v_max, 0, deg_c, g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram", state.thresholds))),
         (("CPU load", number(cpu_pct, 1, "%", g), "", "violet"),
-         ("CPU temp", number(ct_val, 0, deg_c, g), ct_tag, temp_tone(ct_val, "cpu"))),
+         ("CPU temp", number(ct_val, 0, deg_c, g), ct_tag, temp_tone(ct_val, "cpu", state.thresholds))),
         (("RAM used", number(ram_pct, 1, "%", g), "", pressure_tone(ram_pct, "aqua", 85, 95)),
          ("Power / cap", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", 94, 100, strict_crit=True))),
     ]
@@ -498,6 +528,8 @@ def render_storage_net_box(state, w, g):
     link_up = net.get("link_up", False)
     err_c = net.get("err")
     drp_c = net.get("drop")
+    err_d = net.get("err_delta", 0)
+    drp_d = net.get("drop_delta", 0)
 
     link_bps = (link_mbps * 1_000_000.0 / 8.0) if link_mbps else None
     rx_sat = (100.0 * rx_bps / link_bps) if (link_bps and rx_bps is not None) else None
@@ -516,8 +548,9 @@ def render_storage_net_box(state, w, g):
         nic_tone = "mint" if link_up else "dim"
 
     if err_c is not None and drp_c is not None:
-        ed_txt = f"{err_c}/{drp_c}"
-        ed_tone = "crit" if err_c > 0 else ("amber" if drp_c > 0 else "dim")
+        ed_txt = f"{compact_int(err_c)}/{compact_int(drp_c)}"
+        # Highlight only active session growth so static historical boot drops stay calm.
+        ed_tone = "crit" if err_d > 0 else ("amber" if drp_d > 0 else "dim")
     else:
         ed_txt, ed_tone = g.missing, "dim"
 
@@ -525,7 +558,7 @@ def render_storage_net_box(state, w, g):
         (("Disk used", cap_str(d_used, g), "", "blue" if d_used is not None else "dim"),
          ("Disk free", cap_str(d_free, g), "", "plain" if d_free is not None else "dim")),
         (("Fullest", number(full_p, 0, "%", g), full_m if full_p is not None else "", pressure_tone(full_p, "plain", 85, 95)),
-         ("NVMe max", number(nvme_t, 0, deg_c, g), "", temp_tone(nvme_t, "nvme"))),
+         ("NVMe max", number(nvme_t, 0, deg_c, g), "", temp_tone(nvme_t, "nvme", state.thresholds))),
         (("Disk Rd", bps_str(rd_bps, g), "", "mint" if (rd_bps or 0) > 1024 else ("plain" if rd_bps is not None else "dim")),
          ("Rd peak", bps_str(rd_pk, g), "", "dim" if rd_pk is None else "plain")),
         (("Disk Wr", bps_str(wr_bps, g), "", "gold" if (wr_bps or 0) > 1024 else ("plain" if wr_bps is not None else "dim")),
@@ -536,7 +569,7 @@ def render_storage_net_box(state, w, g):
         (("Net TX", bps_str(tx_bps, g), "", tx_tone),
          ("TX peak", bps_str(tx_pk, g), "", "dim" if tx_pk is None else "plain")),
         (("NIC link", nic_val, "", nic_tone),
-         ("Net err/drp", ed_txt, "", ed_tone)),
+         ("Err/Drp", ed_txt, "", ed_tone)),
     ]
 
     inner = max(20, w - 2)
@@ -545,8 +578,8 @@ def render_storage_net_box(state, w, g):
 
     def _cell(lbl, val, tag, tone, cw):
         r_txt = f"{val} {tag}".rstrip()
-        name = lbl if len(lbl) + len(r_txt) + 3 <= cw else lbl.replace(" / ", "/").replace("err/drp", "err")
-        gap = max(1, cw - len(name) - len(r_txt) - 2)
+        name = lbl if text_width(lbl) + text_width(r_txt) + 3 <= cw else lbl.replace(" / ", "/")
+        gap = max(1, cw - text_width(name) - text_width(r_txt) - 2)
         return fit([(" " + name, "dim"), (" " * gap, "plain"), (val, tone),
                     (" " + tag if tag else "", "dim" if tag.startswith("/") else "bold"), (" ", "plain")], cw)
 
@@ -562,7 +595,6 @@ def render_storage_net_box(state, w, g):
 
 
 def _compose_left_bottom(state, sum_w, avail_h, g):
-    """Stack enabled left-bottom boxes (RIG AVERAGES & OUTLIERS + STORAGE & NETWORK)."""
     v = state.view
     if v.show_summary and v.show_storage:
         top_box = render_summary_box_2col(state, sum_w, g)
@@ -579,7 +611,6 @@ def _compose_left_bottom(state, sum_w, avail_h, g):
 
 
 def _render_bottom_panels(state, w, rem_sum, y_start, g, once=False):
-    """Render any enabled combination of summary, storage/network, and persistent GPU procs."""
     v = state.view
     if rem_sum < 2:
         return []
@@ -618,6 +649,14 @@ def _render_bottom_panels(state, w, rem_sum, y_start, g, once=False):
     if want_s:
         return render_summary_band(state, w, min(4, rem_sum), g, once=once)
     return []
+
+
+def _format_vram(vb, g):
+    if vb is None:
+        return g.missing
+    if vb >= GIB:
+        return f"{gib(vb, g)} GB"
+    return f"{vb / MIB:.0f} MB"
 
 
 def render_gpu_process_dock(state, w, budget, g, compact=False):
@@ -660,12 +699,15 @@ def render_gpu_process_dock(state, w, budget, g, compact=False):
     if tags:
         tl += row((" " + "  ".join(tags) + " ", "dim"))
     if count:
+        can_up = first > 0
+        can_dn = last < count
+        arrows = (g.up if can_up else "") + (g.down if can_dn else "")
         if compact:
-            st = f" {g.up}{g.down} {first + 1}-{last}/{count}  g: expand " if count > last - first else " g: expand "
+            st = f" {arrows} {first + 1}-{last}/{count}  g: expand " if arrows else " g: expand "
         else:
             st = f" {first + 1}-{last} of {count} "
-            if count > last - first:
-                st = f" {g.up}{g.down} scroll " + st
+            if arrows:
+                st = f" {arrows} scroll " + st
     else:
         st = " no data " if (partial or not state.cards) else " none running "
     tr = row((st, "dim"))
@@ -686,23 +728,17 @@ def render_gpu_process_dock(state, w, budget, g, compact=False):
             if compact:
                 u_hdr = f"  {'USER':<8}" if show_user else ""
                 return row((f" GPU      PID  {'PROCESS':<{name_w}}{u_hdr}  {'SM%':>4}  {'VRAM':>8}", "dim"))
-            return row((f" GPU      PID  TYPE  {'PROCESS':<{name_w}}  {'USER':<9}  {'SM%':>4}  {'VRAM MiB':>8}", "dim"))
+            return row((f" GPU      PID  TYPE  {'PROCESS':<{name_w}}  {'USER':<9}  {'SM%':>4}  {'VRAM':>8}", "dim"))
         is_peer = bool(p.get("peer"))
         is_foc = focus is not None and p["devices"][0] == focus["index"]
         raw_name = p["cmdline"] if v.cmdline else p["label"]
+        # Reserve space for " [peer]" BEFORE clipping so the marker itself is never truncated.
         if is_peer and not raw_name.endswith("[peer]"):
-            raw_name = f"{raw_name} [peer]"
-        txt = clip_text(raw_name, name_w, g)
-        if compact:
-            vb = p["vram"]
-            if vb is None:
-                mem = g.missing
-            elif vb >= GIB:
-                mem = f"{gib(vb, g)} GB"
-            else:
-                mem = f"{vb / MIB:.0f} MB"
+            suffix = " [peer]"
+            txt = clip_text(raw_name, max(1, name_w - len(suffix)), g) + suffix
         else:
-            mem = number(p["vram"] / MIB, 0, "", g) if p["vram"] is not None else g.missing
+            txt = clip_text(raw_name, name_w, g)
+        mem = _format_vram(p["vram"], g)
         sm = number(p["gpu"], 0, "%", g)
         base_tone = "peer" if is_peer else ("aqua_bold" if is_foc else "bold")
         sm_tone = "peer" if is_peer else ("mint" if (p["gpu"] or 0) > 0 else "dim")
@@ -814,8 +850,13 @@ def render_process_table(state, w, height, g):
                 elif key in ("gpu", "mem", "enc", "dec", "threads"):
                     txt = number(val, 0, "", g)
                 elif key == "name":
-                    txt = str(val) + (" [peer]" if p.get("peer") else "")
-                    tone = "peer" if p.get("peer") else "bold"
+                    if p.get("peer"):
+                        s_raw = str(val)
+                        txt = s_raw if s_raw.endswith("[peer]") else clip_text(s_raw, max(1, length - 7), g) + " [peer]"
+                        tone = "peer"
+                    else:
+                        txt = str(val)
+                        tone = "bold"
                 else:
                     txt = str(val)
                 if key in ("devices", "gpu", "kind") and p["devices"]:
@@ -837,7 +878,7 @@ def render_process_table(state, w, height, g):
     return box(tl, tr, body, w, "border", g)
 
 
-def render_help_modal(w, g):
+def render_help_modal(w, g, version="1.1.0"):
     mw = min(w - 4, 78)
     inner = mw - 2
     entries = [
@@ -846,6 +887,7 @@ def render_help_modal(w, g):
             ("l", "Cycle GPU layout (Auto/Expanded/Compact/3x3/2-Col)"),
             ("g / G", "Toggle / expand nvidia-smi GPU process dock"),
             ("p / Tab", "Toggle full system process table"),
+            ("t", "Cycle color theme (Dark/Transparent/Light/CVD)"),
             ("Space", "Pause / resume live telemetry updates"),
             ("Esc", "Close active overlay / unwind focus"),
         ]),
@@ -855,9 +897,9 @@ def render_help_modal(w, g):
             ("i", "Toggle detail (RX/TX, E/D, PCI bus, UUID, Src)"),
             ("h", "Toggle scrollable per-GPU history chart grid"),
             ("m / H", "Cycle history chart metric (Load/VRAM/MC/Temp/...)"),
-            ("t", "Toggle GHz view in narrow CPU thread cells"),
+            ("Shift+T", "Toggle GHz view in narrow CPU thread cells"),
             ("e / f", "Hide [peer] rows / filter dock to focused GPU"),
-            ("Shift+R", "Reset session peak VRAM temp and power"),
+            ("Shift+R", "Reset session peak VRAM temp, power, and I/O"),
         ]),
         ("PROCESSES & APP", [
             ("a c m v g P", "Sort (Auto/CPU/RAM/VRAM/GPU/PID asc) in procs"),
@@ -865,6 +907,7 @@ def render_help_modal(w, g):
             ("x", "Toggle full redacted /proc/<pid>/cmdline"),
             ("/", "Filter processes by name, cmdline, user, PID"),
             ("Up/Dn PgUp/Dn", "Scroll active list or GPU rows"),
+            ("u", "Check GitHub Releases for updates (opt-in)"),
             ("Shift+S / q", "Save prefs to ~/.config/rigtop/config.toml / quit"),
         ]),
     ]
@@ -875,13 +918,23 @@ def render_help_modal(w, g):
         body.append(row((f" {heading}", "aqua_bold")))
         for k, desc in items:
             body.append(row((f"  {k:<14}", "keycap"), (" " + clip_text(desc, max(10, inner - 17), g), "plain")))
-    return box(row((" RIGTOP HELP ", "brand")), row((" ? or Esc to close ", "dim")), body, mw, "border_focus", g)
+    return box(row((f" RIGTOP v{version} HELP ", "brand")), row((" ? or Esc to close ", "dim")), body, mw, "border_focus", g)
 
 
-def render_panels_modal(state, w, g):
+def render_panels_modal(state, w, h, g):
     mw = min(w - 4, 62)
     inner = mw - 2
     v = state.view
+    n = len(state.cards)
+    tight_map = {}
+    est_body = max(1, h - (6 if v.show_ram else 2))
+    tight_storage = v.show_storage and (est_body - max(5, n * 2 + 2) < 16)
+    tight_gprocs = v.show_gpu_procs and (est_body - max(5, n * 2 + 2) < 6) and not v.gpu_list
+    if tight_storage:
+        tight_map["storage"] = "(tight)"
+    if tight_gprocs:
+        tight_map["gpu_procs"] = "(tight)"
+
     body = [
         row((clip_text(" Toggle sections on/off (layout reflows automatically):", inner, g), "dim")),
         [],
@@ -893,17 +946,30 @@ def render_panels_modal(state, w, g):
         chk = "[x]" if on else "[ ]"
         chk_tone = "mint_bold" if on else "dim"
         lbl_tone = "aqua_bold" if sel else ("bold" if on else "dim")
-        body.append(row(
+        note = f" {tight_map[key]}" if (on and key in tight_map) else ""
+        max_lbl = max(8, inner - 12 - len(note))
+        spans = [
             (ptr, "aqua_bold" if sel else "plain"),
             (chk, chk_tone),
             (f" {idx + 1}  ", "keycap" if sel else "dim"),
-            (clip_text(label, max(8, inner - 12), g), lbl_tone),
-        ))
+            (clip_text(label, max_lbl, g), lbl_tone),
+        ]
+        if note:
+            spans.append((note, "dim"))
+        body.append(row(*spans))
     body.extend([
         [],
-        row((clip_text(" 1-6/Space: toggle   a: show all   S: save default", inner, g), "dim")),
+        row((clip_text(" Up/Dn move  1-6/Space toggle  a all  Shift+S save", inner, g), "dim")),
     ])
     return box(row((" RIGTOP PANELS ", "brand")), row((" v or Esc to close ", "dim")), body, mw, "border_focus", g)
+
+
+def _focus_key_label(state):
+    n = len(state.cards)
+    if n <= 1:
+        return None
+    hi = min(9, n - 1)
+    return f"0-{hi}"
 
 
 def render_footer(state, w, g):
@@ -911,14 +977,21 @@ def render_footer(state, w, g):
     if v.editing:
         return fit([(f" Find /{v.query}_   Enter apply   Esc clear", "keys")], w, "keys")
     if v.menu:
-        items = [("1-6", "toggle"), ("Space", "toggle"), ("a", "show all"), ("S", "save"), ("v/Esc", "close"), ("q", "quit")]
+        items = [("Up/Dn", "move"), ("1-6/Space", "toggle"), ("a", "all"), ("Shift+S", "save")]
+        pinned = [("v/Esc", "close"), ("q", "quit")]
     elif v.processes:
-        items = [("p", "close"), ("a/c/m/v/g/P", "sort"), ("r", "rev"), ("x", "cmd"), ("/", "find"), ("?", "help"), ("q", "quit")]
+        items = [("p", "close"), ("v", "panels"), ("a/c/m/v/g/P", "sort"), ("r", "rev"), ("x", "cmd"), ("/", "find")]
+        pinned = [("?", "help"), ("q", "quit")]
     elif v.charts:
-        mlabel = GRAPHS[v.graph % len(GRAPHS)][1].replace("°", g.deg)
-        items = [("h", "close"), ("m", f"metric:{mlabel}"), ("Up/Dn", "scroll"), ("0-8", "focus"), ("v", "panels"), ("g", "GPU procs"), ("p", "SYS processes"), ("?", "help"), ("q", "quit")]
+        mlabel = GRAPHS[v.graph % len(GRAPHS)][1].replace("\u00b0", g.deg)
+        items = [("h", "close"), ("m", f"metric:{mlabel}"), ("Up/Dn", "scroll"), ("v", "panels"), ("g", "GPU procs"), ("p", "SYS processes")]
+        fk = _focus_key_label(state)
+        if fk:
+            items.insert(3, (fk, "focus"))
+        pinned = [("?", "help"), ("q", "quit")]
     elif v.gpu_list:
-        items = [("g", "close"), ("l", "layout"), ("v", "panels"), ("e", "peers"), ("f", "only#"), ("x", "cmd"), ("p", "SYS processes"), ("?", "help"), ("q", "quit")]
+        items = [("g", "close"), ("l", "layout"), ("v", "panels"), ("e", "peers"), ("f", "only#"), ("x", "cmd"), ("p", "SYS processes")]
+        pinned = [("?", "help"), ("q", "quit")]
     else:
         pc = state.host.get("proc_count", len(state.host["processes"]))
         items = [
@@ -926,36 +999,71 @@ def render_footer(state, w, g):
             ("v", "panels"),
             ("h", "charts"),
             ("g", "GPU procs"),
-            ("p", f"SYS processes({pc})" if w >= 122 else "SYS processes"),
-            ("0-8", "focus"),
-            ("i", "info"),
-            ("Space", "pause"),
-            ("S", "save"),
-            ("?", "help"),
-            ("q", "quit"),
+            ("p", f"SYS processes({pc})" if w >= 145 else "SYS processes"),
+            ("t", f"theme:{v.theme}" if w >= 145 else "theme"),
+            ("u", "update"),
         ]
+        fk = _focus_key_label(state)
+        if fk:
+            items.append((fk, "focus"))
+        items.extend([
+            ("i", "info"),
+            ("S", "save"),
+            ("Space", "pause"),
+        ])
+        pinned = [("?", "help"), ("q", "quit")]
+
+    def _build_pinned(sep):
+        out = []
+        for idx, (key, label) in enumerate(pinned):
+            out.append((key, "keycap"))
+            tail = sep if idx < len(pinned) - 1 else " "
+            out.append((f" {label}{tail}", "keys"))
+        return out
+
+    toast = state.active_toast()
+    pin_2 = _build_pinned("  ")
+    pin_w2 = text_width(plain(pin_2))
+    right_t = ""
+    if toast:
+        toast_cap = max(10, w - pin_w2 - 14)
+        right_t = f" {clip_text(toast, toast_cap, g)} "
+    toast_w = text_width(right_t)
+
+    # Use double-space separation when everything fits; otherwise tighten to single-space so key actions stay visible.
+    total_double = 1 + sum(text_width(f"{k} {lbl}") for k, lbl in items) + max(0, len(items) - 1) * 2
+    sep = "  " if total_double <= max(0, w - pin_w2 - toast_w - 1) else " "
+    pin_spans = pin_2 if sep == "  " else _build_pinned(" ")
+    pin_w = text_width(plain(pin_spans))
+
+    if toast:
+        toast_cap = max(10, w - pin_w - 14)
+        right_t = f" {clip_text(toast, toast_cap, g)} "
+        toast_w = text_width(right_t)
+
     spans = [(" ", "keys")]
-    for key, label in items:
-        chunk = f"{key} {label}  "
-        if len(plain(spans)) + len(chunk.rstrip()) > w - 1:
+    budget = max(0, w - pin_w - toast_w - 1)
+    for idx, (key, label) in enumerate(items):
+        cur_w = text_width(plain(spans))
+        chunk_w = text_width(f"{key} {label}")
+        if cur_w + chunk_w > budget:
             break
         spans.append((key, "keycap"))
-        spans.append((f" {label}  ", "keys"))
-    toast = state.active_toast()
-    if toast:
-        right = f" {toast} "
-        if len(plain(spans)) + len(right) <= w:
-            spans = fit(spans, w - len(right), "keys") + [(right, "brand")]
-    return fit(spans, w, "keys")
+        tail = sep if idx < len(items) - 1 else ""
+        spans.append((f" {label}{tail}", "keys"))
+
+    if toast_w:
+        left_w = max(0, w - toast_w - pin_w)
+        return fit(spans, left_w, "keys") + [(right_t, "brand")] + pin_spans
+    return fit(spans, max(0, w - pin_w), "keys") + pin_spans
 
 
-def render(state, w, h, glyphs=UNICODE, once=False):
-    """Render full terminal frame of exactly h lines, each of exact width w."""
+def render(state, w, h, glyphs=UNICODE, once=False, version="1.1.0"):
+    """Render full terminal frame of exactly h lines, each of exact display width w."""
     g = glyphs
     state.gpu_hitboxes = []
     state.gpu_proc_box = None
     state.gpu_cards_overflow = False
-    state.chart_span = 0.0
     if w < 60 or h < 12:
         msg = f" RigTop needs >=60x12 (now {w}x{h}). q quit"
         lines = [fit(row((msg, "amber")), w)] + [[(" " * w, "plain")]] * max(0, h - 1)
@@ -963,50 +1071,58 @@ def render(state, w, h, glyphs=UNICODE, once=False):
     if state.host is None:
         lines = [fit(row((" RIGTOP ", "brand"), (" Collecting telemetry...", "dim")), w)]
         lines += [[(" " * w, "plain")]] * max(0, h - 2)
-        return lines + [fit([(" q quit", "keys")], w, "keys")]
+        return lines + ([fit([(" q quit", "keys")], w, "keys")] if not once else [[(" " * w, "plain")]])
 
     v = state.view
+    footer_h = 0 if once else 1
+    usable_h = h - footer_h
+
     lines = [render_banner(state, w, g)]
     if v.show_ram:
         lines.extend(render_memory_band(state, w, g))
         if h >= 42 and not v.processes and w >= 96:
             lines.append([])
 
-    body_h = max(1, h - len(lines) - 1)
+    body_h = max(1, usable_h - len(lines))
     n = len(state.cards)
 
     if v.processes:
         gpu_lines = render_gpu_section(state, w, max(4, n + 3), body_h, len(lines), g)
         lines.extend(gpu_lines)
         lines.append(render_cpu_line(state, w, g))
-        rem = h - 1 - len(lines)
+        rem = usable_h - len(lines)
         if rem >= 4:
             lines.extend(render_process_table(state, w, rem, g))
         else:
             lines.append(fit(row((" Enlarge window for process list", "amber")), w))
     elif v.charts:
+        want_bot = v.show_summary or v.show_storage or v.show_gpu_procs
         tall_charts = w >= 76 and body_h >= n * 3 + 36
-        if tall_charts:
-            gpu_max = max(6, n * 3 - 1)
-            cpu_want = 5
-            sum_want = 4
+        if v.show_gpus:
+            if tall_charts:
+                gpu_max = max(6, n * 3 - 1)
+                cpu_want = 5 if v.show_cpu else 0
+                sum_want = 4 if want_bot else 0
+            else:
+                gpu_max = max(4, min(n + 3, max(4, body_h - 10)))
+                cpu_want = (1 if body_h < 42 else 5) if v.show_cpu else 0
+                sum_want = (3 if body_h >= 24 else (2 if body_h >= 18 else 0)) if want_bot else 0
+            lines.extend(render_gpu_section(state, w, gpu_max, body_h, len(lines), g))
         else:
-            gpu_max = max(4, min(n + 3, max(4, body_h - 10)))
-            cpu_want = 1 if body_h < 42 else 5
-            sum_want = 3 if body_h >= 24 else (2 if body_h >= 18 else 0)
-        lines.extend(render_gpu_section(state, w, gpu_max, body_h, len(lines), g))
-        rem = max(0, h - 1 - len(lines))
+            cpu_want = (1 if body_h < 32 else 5) if v.show_cpu else 0
+            sum_want = (3 if body_h >= 22 else 0) if want_bot else 0
+        rem = max(0, usable_h - len(lines))
         chart_min = 7
         if rem >= chart_min + cpu_want + sum_want:
             chart_h = rem - cpu_want - sum_want
-            if tall_charts:
+            if tall_charts and cpu_want:
                 max_chart = min(35, max(18, chart_h))
                 extra = max(0, chart_h - max_chart)
                 chart_h = max_chart
                 cpu_want += extra
-        elif rem >= chart_min + 1:
+        elif rem >= chart_min + (1 if cpu_want else 0):
             sum_want = 0
-            cpu_want = 1 if rem >= chart_min + 1 else 0
+            cpu_want = 1 if (cpu_want and rem >= chart_min + 1) else 0
             chart_h = rem - cpu_want
         else:
             sum_want = 0
@@ -1019,11 +1135,11 @@ def render(state, w, h, glyphs=UNICODE, once=False):
             lines.extend(render_gpu_history_grid(state, w, chart_h, len(lines), g))
         elif chart_h >= 1:
             lines.append(fit(row((" Enlarge window for GPU history charts", "amber")), w))
-        rem2 = max(0, h - 1 - len(lines))
+        rem2 = max(0, usable_h - len(lines))
         if cpu_want >= 1 and rem2 > 0:
             use_cpu = min(cpu_want, max(1, rem2 - sum_want))
             lines.extend(render_cpu_section(state, w, use_cpu, g, boxed=use_cpu >= 6 and w >= 90))
-        rem3 = max(0, h - 1 - len(lines))
+        rem3 = max(0, usable_h - len(lines))
         if sum_want >= 2 and rem3 >= 2:
             lines.extend(_render_bottom_panels(state, w, rem3, len(lines), g, once=once))
     else:
@@ -1039,7 +1155,7 @@ def render(state, w, h, glyphs=UNICODE, once=False):
             if v.gpu_list:
                 cpu_min = (5 if body_h >= (n * 3 + 12) else 1) if want_cpu else 0
                 sum_min = (3 if body_h >= (n * 3 + 10) else (2 if body_h >= 20 else 0)) if v.show_summary else 0
-                dock_min = 5 if body_h >= 18 else 3
+                dock_min = 8 if body_h >= 26 else (5 if body_h >= 18 else 3)
                 gpu_max = max(5, body_h - cpu_min - sum_min - dock_min)
             else:
                 cpu_min = (5 if body_h >= 18 else 1) if want_cpu else 0
@@ -1059,14 +1175,14 @@ def render(state, w, h, glyphs=UNICODE, once=False):
                 gpu_lines = render_gpu_section(state, w, gpu_max, eff_body, len(lines), g)
                 lines.extend(gpu_lines)
 
-            rem = max(0, h - 1 - len(lines))
+            rem = max(0, usable_h - len(lines))
             if v.gpu_list:
                 sum_h = (3 if rem >= 11 else (2 if rem >= 7 else 0)) if v.show_summary else 0
                 avail = rem - sum_h
                 if want_cpu:
-                    if avail >= 11:
-                        cpu_h = 6 if (avail >= 13 and w >= 90) else 5
-                        dock_h = max(5, avail - cpu_h)
+                    if avail >= 14:
+                        cpu_h = 6 if (avail >= 16 and w >= 90) else 5
+                        dock_h = max(8, avail - cpu_h)
                     elif avail >= 5:
                         cpu_h = 1
                         dock_h = avail - 1
@@ -1109,19 +1225,20 @@ def render(state, w, h, glyphs=UNICODE, once=False):
                 cpu_boxed = cpu_h >= 6 and w >= 90
                 if cpu_h >= 1:
                     lines.extend(render_cpu_section(state, w, cpu_h, g, boxed=cpu_boxed))
-                rem_sum = max(0, h - 1 - len(lines))
+                rem_sum = max(0, usable_h - len(lines))
                 if rem_sum >= 2 and sum_h >= 2:
                     lines.extend(_render_bottom_panels(state, w, rem_sum, len(lines), g, once=once))
 
-    frame = [fit(line, w) for line in lines[:h - 1]]
-    while len(frame) < h - 1:
+    frame = [fit(line, w) for line in lines[:usable_h]]
+    while len(frame) < usable_h:
         frame.append([(" " * w, "plain")])
-    frame.append(render_footer(state, w, g))
+    if not once:
+        frame.append(render_footer(state, w, g))
 
     if v.menu and w >= 40 and h >= 14:
-        modal = render_panels_modal(state, w, g)
+        modal = render_panels_modal(state, w, h, g)
         frame = overlay_centered(frame, modal, w, h)
     elif v.help and w >= 40 and h >= 18:
-        modal = render_help_modal(w, g)
+        modal = render_help_modal(w, g, version=version)
         frame = overlay_centered(frame, modal, w, h)
     return frame

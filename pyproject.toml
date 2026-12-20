@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rigtop"
+version = "1.1.0"
+description = "Single-screen, read-only Linux terminal monitor for multi-GPU rigs (NVIDIA, AMD, Intel)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Jared", email = "69087334+TheInfamousJrod@users.noreply.github.com" }]
+keywords = ["gpu", "nvidia", "amd", "intel", "nvlink", "vram", "monitor", "tui", "llm", "homelab"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console :: Curses",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Hardware",
+  "Topic :: System :: Monitoring",
+]
+dependencies = ["psutil>=5.9"]
+
+[project.urls]
+Homepage = "https://github.com/TheInfamousJrod/rigtop"
+Repository = "https://github.com/TheInfamousJrod/rigtop"
+Issues = "https://github.com/TheInfamousJrod/rigtop/issues"
+APT = "https://theinfamousjrod.github.io/rigtop/"
+
+[project.scripts]
+rigtop = "rigtop.cli:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]

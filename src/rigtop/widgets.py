@@ -1,6 +1,8 @@
 """Pure terminal rendering primitives (bars, stacked meters, charts, boxes, tones)."""
 
 from dataclasses import dataclass
+import math
+import unicodedata
 
 
 TIB = 1 << 40
@@ -24,6 +26,7 @@ class Glyphs:
     bar_track: str
     bar_none: str
     block_half: str
+    block_track: str
     seg_used: str
     seg_cache: str
     seg_free: str
@@ -48,26 +51,65 @@ class Glyphs:
 
 
 UNICODE = Glyphs(
-    tl="╭", tr="╮", bl="╰", br="╯", h="─", v="│", tm="┬", bm="┴",
-    bar_full="━", bar_half="╸", bar_track="─", bar_none="┄",
-    block_half="▌",
-    seg_used="█", seg_cache="▓", seg_free="░",
-    swatch_used="■", swatch_cache="■", swatch_free="■",
-    missing="\u2014", ellipsis="…", times="×", deg="°", dot="·",
-    pointer="▸", up="▲", down="▼", braille=True, guide="┈",
-    accent="┃", link="↔", ml="├", mr="┤", cross="┼",
+    tl="\u256d", tr="\u256e", bl="\u2570", br="\u256f", h="\u2500", v="\u2502", tm="\u252c", bm="\u2534",
+    bar_full="\u2501", bar_half="\u2578", bar_track="\u2500", bar_none="\u2504",
+    block_half="\u258c", block_track="\u2500",
+    seg_used="\u2588", seg_cache="\u2593", seg_free="\u2591",
+    swatch_used="\u25a0", swatch_cache="\u25a0", swatch_free="\u25a0",
+    missing="\u2014", ellipsis="\u2026", times="\u00d7", deg="\u00b0", dot="\u00b7",
+    pointer="\u25b8", up="\u25b2", down="\u25bc", braille=True, guide="\u2508",
+    accent="\u2503", link="\u2194", ml="\u251c", mr="\u2524", cross="\u253c",
 )
 
 ASCII = Glyphs(
     tl="+", tr="+", bl="+", br="+", h="-", v="|", tm="+", bm="+",
     bar_full="=", bar_half="-", bar_track=".", bar_none="-",
-    block_half="=",
+    block_half="=", block_track=".",
     seg_used="#", seg_cache="+", seg_free=".",
     swatch_used="#", swatch_cache="+", swatch_free=".",
     missing="-", ellipsis="~", times="x", deg="", dot=".",
     pointer=">", up="^", down="v", braille=False, guide=".",
     accent="|", link="-", ml="+", mr="+", cross="+",
 )
+
+
+def char_width(ch):
+    """Display cell width of one Unicode character."""
+    if not ch:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    if ord(ch) < 128:
+        return 1
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text):
+    """Total terminal cell width of a string."""
+    if not text:
+        return 0
+    if text.isascii():
+        return len(text)
+    return sum(char_width(ch) for ch in text)
+
+
+def round_int(value):
+    """Half-up rounding so 32.5 displays consistently as 33 instead of banker's 32."""
+    if value >= 0:
+        return int(math.floor(value + 0.5))
+    return -int(math.floor(-value + 0.5))
+
+
+def compact_int(value):
+    """Compact large non-negative integers (e.g., 155339 -> 155K, 1200000 -> 1.2M)."""
+    if value is None:
+        return "-"
+    n = int(value)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{round_int(n / 1_000)}K"
+    return str(n)
 
 
 def row(*items):
@@ -78,8 +120,25 @@ def plain(line):
     return "".join(s for s, _ in line)
 
 
+def _clip_to_cells(text, max_cells):
+    if max_cells <= 0 or not text:
+        return "", 0
+    if text.isascii():
+        chunk = text[:max_cells]
+        return chunk, len(chunk)
+    out = []
+    used = 0
+    for ch in text:
+        cw = char_width(ch)
+        if used + cw > max_cells:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out), used
+
+
 def fit(line, width, theme="plain"):
-    """Clip and pad a styled span list to exact width."""
+    """Clip and pad a styled span list to exact display cell width."""
     if width <= 0:
         return []
     out = []
@@ -88,9 +147,10 @@ def fit(line, width, theme="plain"):
         if rem <= 0:
             break
         if text:
-            chunk = text[:rem]
-            out.append((chunk, color))
-            rem -= len(chunk)
+            chunk, used = _clip_to_cells(text, rem)
+            if chunk:
+                out.append((chunk, color))
+                rem -= used
     if rem > 0:
         out.append((" " * rem, theme))
     return out
@@ -99,15 +159,22 @@ def fit(line, width, theme="plain"):
 def clip_text(text, width, glyphs=UNICODE):
     if width <= 0:
         return ""
-    if len(text) <= width:
+    if text_width(text) <= width:
         return text
     if width == 1:
-        return text[:1]
-    return text[:width - 1] + glyphs.ellipsis
+        chunk, _ = _clip_to_cells(text, 1)
+        return chunk
+    ew = text_width(glyphs.ellipsis)
+    chunk, _ = _clip_to_cells(text, max(0, width - ew))
+    return chunk + glyphs.ellipsis
 
 
 def number(value, decimals=0, suffix="", glyphs=UNICODE):
-    return glyphs.missing if value is None else f"{value:.{decimals}f}{suffix}"
+    if value is None:
+        return glyphs.missing
+    if decimals == 0:
+        return f"{round_int(value)}{suffix}"
+    return f"{value:.{decimals}f}{suffix}"
 
 
 def gib(value, glyphs=UNICODE):
@@ -140,7 +207,7 @@ def rate(kib_per_s, glyphs=UNICODE):
 
 
 def rate_pair(rx_kib, tx_kib, glyphs=UNICODE):
-    """Format an RX/TX pair using one consistent unit (M/s or GB/s) so mixed rates stay accurate."""
+    """Format an RX/TX pair using one consistent unit (MB/s or GB/s) so mixed rates stay accurate."""
     if rx_kib is None and tx_kib is None:
         return f"{glyphs.missing}/{glyphs.missing}"
     rx_m = None if rx_kib is None else rx_kib / 1024.0
@@ -171,18 +238,18 @@ def cap_str(value, glyphs=UNICODE):
 
 
 def bps_str(value, glyphs=UNICODE):
-    """Format bytes/sec cleanly as GB/s, M/s, or K/s."""
+    """Format bytes/sec explicitly as GB/s, MB/s, or KB/s."""
     if value is None:
         return glyphs.missing
     if value >= 1000 * MIB:
         return f"{value / GIB:.1f} GB/s"
     if value >= 100 * MIB:
-        return f"{value / MIB:.0f} M/s"
+        return f"{value / MIB:.0f} MB/s"
     if value >= MIB:
-        return f"{value / MIB:.1f} M/s"
+        return f"{value / MIB:.1f} MB/s"
     if value >= 1024:
-        return f"{value / 1024:.0f} K/s"
-    return "0.0 M/s"
+        return f"{value / 1024:.0f} KB/s"
+    return "0.0 MB/s"
 
 
 def uptime_str(seconds):
@@ -211,59 +278,86 @@ def span_ids(ids, glyphs=UNICODE):
     return ",".join(parts) or glyphs.missing
 
 
-def temp_tone(deg, kind="core"):
+DEFAULT_THRESHOLDS = {
+    "vram_gold": 55.0,
+    "vram_amber": 72.0,
+    "vram_orange": 84.0,
+    "vram_crit": 92.0,
+    "core_gold": 55.0,
+    "core_orange": 70.0,
+    "core_crit": 82.0,
+    "hot_gold": 65.0,
+    "hot_orange": 80.0,
+    "hot_crit": 92.0,
+    "nvme_gold": 50.0,
+    "nvme_amber": 62.0,
+    "nvme_orange": 70.0,
+    "nvme_crit": 75.0,
+    "dimm_gold": 45.0,
+    "dimm_orange": 55.0,
+    "dimm_crit": 65.0,
+}
+
+
+def _thr(thresholds, key):
+    if thresholds and key in thresholds:
+        return thresholds[key]
+    return DEFAULT_THRESHOLDS[key]
+
+
+def temp_tone(deg, kind="core", thresholds=None):
     """Semantic thermal tone (cool -> warm -> amber -> orange -> critical red)."""
     if deg is None:
         return "dim"
     if kind == "vram":
-        if deg >= 92:
+        if deg >= _thr(thresholds, "vram_crit"):
             return "crit"
-        if deg >= 84:
+        if deg >= _thr(thresholds, "vram_orange"):
             return "orange"
-        if deg >= 72:
+        if deg >= _thr(thresholds, "vram_amber"):
             return "amber"
-        if deg >= 55:
+        if deg >= _thr(thresholds, "vram_gold"):
             return "gold"
         return "mint"
     if kind == "hot":
-        if deg >= 92:
+        if deg >= _thr(thresholds, "hot_crit"):
             return "crit"
-        if deg >= 80:
+        if deg >= _thr(thresholds, "hot_orange"):
             return "orange"
-        if deg >= 65:
+        if deg >= _thr(thresholds, "hot_gold"):
             return "gold"
         return "mint"
     if kind == "nvme":
-        if deg >= 75:
+        if deg >= _thr(thresholds, "nvme_crit"):
             return "crit"
-        if deg >= 70:
+        if deg >= _thr(thresholds, "nvme_orange"):
             return "orange"
-        if deg >= 62:
+        if deg >= _thr(thresholds, "nvme_amber"):
             return "amber"
-        if deg >= 50:
+        if deg >= _thr(thresholds, "nvme_gold"):
             return "gold"
         return "mint"
     if kind == "dimm":
-        if deg >= 65:
+        if deg >= _thr(thresholds, "dimm_crit"):
             return "crit"
-        if deg >= 55:
+        if deg >= _thr(thresholds, "dimm_orange"):
             return "orange"
-        if deg >= 45:
+        if deg >= _thr(thresholds, "dimm_gold"):
             return "gold"
         return "mint"
     # GPU core / CPU package & CCD.
-    if deg >= 82:
+    if deg >= _thr(thresholds, "core_crit"):
         return "crit"
-    if deg >= 70:
+    if deg >= _thr(thresholds, "core_orange"):
         return "orange"
-    if deg >= 55:
+    if deg >= _thr(thresholds, "core_gold"):
         return "gold"
     return "mint"
 
 
-def temp_pill(deg, kind="core"):
+def temp_pill(deg, kind="core", thresholds=None):
     """High-contrast tinted background pill role matching temp_tone()."""
-    return "tpill_" + temp_tone(deg, kind)
+    return "tpill_" + temp_tone(deg, kind, thresholds=thresholds)
 
 
 def pressure_tone(percent, base="blue", warn=85, crit=96, strict_crit=False):
@@ -298,7 +392,7 @@ def meter(percent, width, color, glyphs=UNICODE):
 
 
 def block_meter(percent, width, color, glyphs=UNICODE):
-    """Chunky full-height block meter with half-cell horizontal precision."""
+    """Chunky full-height block meter with half-cell precision and calm empty track."""
     if width <= 0:
         return []
     if percent is None:
@@ -309,7 +403,7 @@ def block_meter(percent, width, color, glyphs=UNICODE):
         units = 1
     full, half = divmod(min(width * 2, units), 2)
     fill = glyphs.seg_used * full + (glyphs.block_half if half else "")
-    rest = glyphs.seg_free * max(0, width - len(fill))
+    rest = glyphs.block_track * max(0, width - len(fill))
     out = []
     if fill:
         out.append((fill, color))
@@ -349,49 +443,43 @@ def _bresenham(x0, y0, x1, y1):
     sx = 1 if x0 < x1 else -1
     sy = 1 if y0 < y1 else -1
     err = dx + dy
-    x, y = x0, y0
     while True:
-        yield x, y
-        if x == x1 and y == y1:
+        yield x0, y0
+        if x0 == x1 and y0 == y1:
             break
         e2 = 2 * err
         if e2 >= dy:
             err += dy
-            x += sx
+            x0 += sx
         if e2 <= dx:
             err += dx
-            y += sy
+            y0 += sy
 
 
-def multi_trace(series_list, width, height, ceiling=100, warn_at=None, glyphs=UNICODE):
-    """Plot 1..N overlaid continuous line curves into width x height styled lines.
-
-    series_list: list of (samples_iterable, tone). Later series take color precedence.
-    Returns a list of `height` styled span lines, each of exact length `width`.
-    """
+def multi_trace(series_list, width, height, ceiling=100.0, warn_at=None, glyphs=UNICODE):
+    """Overlay 1..N series inside a Braille (2x4 sub-pixel) or ASCII plot grid."""
     if width <= 0 or height <= 0:
         return []
-    ceil_val = ceiling if ceiling > 0 else 100
+    ceil_val = max(1e-6, float(ceiling))
     if not glyphs.braille:
         return _ascii_trace(series_list, width, height, ceil_val, warn_at, glyphs)
 
-    sub_w = width * 2
-    sub_h = height * 4
-    bottom = sub_h - 1
+    px_w = width * 2
+    px_h = height * 4
     dots = [[0] * width for _ in range(height)]
     tones = [[None] * width for _ in range(height)]
+    bottom = px_h - 1
 
     for samples, tone in series_list:
-        pts = list(samples)[-sub_w:]
-        offset = sub_w - len(pts)
+        pts = list(samples)[-px_w:]
+        offset = px_w - len(pts)
         prev = None
-        for idx, val in enumerate(pts):
+        for i, val in enumerate(pts):
             if val is None:
                 prev = None
                 continue
-            sx = offset + idx
-            ratio = min(1.0, max(0.0, val / ceil_val))
-            sy = bottom - round(bottom * ratio)
+            sx = offset + i
+            sy = bottom - round(bottom * min(1.0, max(0.0, val / ceil_val)))
             if prev is None:
                 dots[sy // 4][sx // 2] |= _BRAILLE_DOTS[sx % 2][sy % 4]
                 tones[sy // 4][sx // 2] = tone
@@ -405,7 +493,7 @@ def multi_trace(series_list, width, height, ceiling=100, warn_at=None, glyphs=UN
     if warn_at is not None and 0 < warn_at < ceil_val:
         warn_sy = bottom - round(bottom * (warn_at / ceil_val))
         warn_row = warn_sy // 4
-    mid_row = height // 2 if height >= 3 else None
+    mid_row = (height - 1) // 2 if height >= 3 else None
 
     lines = []
     for r in range(height):
@@ -469,16 +557,16 @@ def _ascii_trace(series_list, width, height, ceil_val, warn_at, glyphs):
 
 def box_top(left_spans, right_spans, width, border_tone="border", glyphs=UNICODE):
     inner = max(0, width - 2)
-    l_len = len(plain(left_spans))
-    r_len = len(plain(right_spans))
+    l_len = text_width(plain(left_spans))
+    r_len = text_width(plain(right_spans))
     if l_len + r_len + 2 > inner:
         right_spans = []
         r_len = 0
     if l_len > inner - 1:
         left_spans = fit(left_spans, max(0, inner - 1), border_tone)
-        l_len = len(plain(left_spans))
+        l_len = text_width(plain(left_spans))
     lead = glyphs.h if l_len else ""
-    fill = max(0, inner - len(lead) - l_len - r_len)
+    fill = max(0, inner - text_width(lead) - l_len - r_len)
     spans = [(glyphs.tl + lead, border_tone)] + left_spans + [(glyphs.h * fill, border_tone)] + right_spans + [(glyphs.tr, border_tone)]
     return fit(spans, width, border_tone)
 
@@ -491,16 +579,16 @@ def box_bottom(width, border_tone="border", glyphs=UNICODE, left_spans=None, rig
     inner = width - 2
     ls = left_spans or []
     rs = right_spans or []
-    l_len = len(plain(ls))
-    r_len = len(plain(rs))
+    l_len = text_width(plain(ls))
+    r_len = text_width(plain(rs))
     if l_len + r_len + 2 > inner:
         rs = []
         r_len = 0
     if l_len > inner - 1:
         ls = fit(ls, max(0, inner - 1), border_tone)
-        l_len = len(plain(ls))
+        l_len = text_width(plain(ls))
     lead = glyphs.h if l_len else ""
-    fill = max(0, inner - len(lead) - l_len - r_len)
+    fill = max(0, inner - text_width(lead) - l_len - r_len)
     spans = [(glyphs.bl + lead, border_tone)] + ls + [(glyphs.h * fill, border_tone)] + rs + [(glyphs.br, border_tone)]
     return fit(spans, width, border_tone)
 
@@ -545,21 +633,42 @@ def split_widths(total, count, gap=0):
 
 
 def overlay_centered(base_lines, modal_lines, width, height):
-    """Composite a centered modal box cleanly over base_lines."""
+    """Composite a centered modal box cleanly over base_lines with a 1-cell margin when room permits."""
     out = [fit(line, width) for line in base_lines]
     mh = len(modal_lines)
     if mh == 0:
         return out
-    mw = len(plain(modal_lines[0]))
+    mw = text_width(plain(modal_lines[0]))
+    pad_x = 1 if width >= mw + 2 else 0
+    pad_y = 1 if height - 1 >= mh + 2 else 0
     top = max(0, (height - mh) // 2)
     left = max(0, (width - mw) // 2)
+
+    if pad_y and top - 1 >= 0:
+        py = top - 1
+        bg_l = _slice_spans(out[py], 0, max(0, left - pad_x))
+        bg_r = _slice_spans(out[py], min(width, left + mw + pad_x), width)
+        pw = min(width, left + mw + pad_x) - max(0, left - pad_x)
+        out[py] = fit(bg_l + [(" " * pw, "modal_pad")] + bg_r, width)
+
     for r, mline in enumerate(modal_lines):
         y = top + r
         if y >= height - 1:
             break
-        bg_left = _slice_spans(out[y], 0, left)
-        bg_right = _slice_spans(out[y], left + mw, width)
-        out[y] = fit(bg_left + fit(mline, mw) + bg_right, width)
+        l_edge = max(0, left - pad_x)
+        r_edge = min(width, left + mw + pad_x)
+        bg_left = _slice_spans(out[y], 0, l_edge)
+        bg_right = _slice_spans(out[y], r_edge, width)
+        lp = [(" " * (left - l_edge), "modal_pad")] if left > l_edge else []
+        rp = [(" " * (r_edge - (left + mw)), "modal_pad")] if r_edge > left + mw else []
+        out[y] = fit(bg_left + lp + fit(mline, mw) + rp + bg_right, width)
+
+    if pad_y and top + mh < height - 1:
+        py = top + mh
+        bg_l = _slice_spans(out[py], 0, max(0, left - pad_x))
+        bg_r = _slice_spans(out[py], min(width, left + mw + pad_x), width)
+        pw = min(width, left + mw + pad_x) - max(0, left - pad_x)
+        out[py] = fit(bg_l + [(" " * pw, "modal_pad")] + bg_r, width)
     return out
 
 
@@ -569,12 +678,24 @@ def _slice_spans(spans, start, end):
     out = []
     pos = 0
     for text, tone in spans:
-        nxt = pos + len(text)
+        tw = text_width(text)
+        nxt = pos + tw
         if nxt > start and pos < end:
-            lo = max(0, start - pos)
-            hi = min(len(text), end - pos)
-            if hi > lo:
-                out.append((text[lo:hi], tone))
+            if text.isascii():
+                lo = max(0, start - pos)
+                hi = min(len(text), end - pos)
+                if hi > lo:
+                    out.append((text[lo:hi], tone))
+            else:
+                col = pos
+                buf = []
+                for ch in text:
+                    cw = char_width(ch)
+                    if col >= start and col + cw <= end:
+                        buf.append(ch)
+                    col += cw
+                if buf:
+                    out.append(("".join(buf), tone))
         pos = nxt
         if pos >= end:
             break

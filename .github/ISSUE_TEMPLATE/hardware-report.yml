@@ -1,0 +1,45 @@
+name: Hardware Validation Report
+description: Report real-hardware results for AMD, Intel, datacenter NVIDIA, ARM64, or >32-thread servers
+title: "[Hardware] "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing RigTop on your hardware! Please attach sanitized output from `rigtop --diagnose` and `rigtop --once --width 120 --height 40` (no UUIDs, usernames, or secrets are emitted by `--diagnose`).
+  - type: dropdown
+    id: vendor
+    attributes:
+      label: Primary GPU Vendor / Driver
+      options:
+        - AMD (amdgpu)
+        - AMD (radeon)
+        - Intel (xe)
+        - Intel (i915)
+        - NVIDIA (datacenter / headless / container)
+        - NVIDIA (consumer GeForce)
+        - Mixed-vendor (e.g., NVIDIA + AMD/Intel iGPU)
+        - ARM64 / Grace / DGX Spark / Jetson
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU model(s), CPU, Distro & Kernel
+      placeholder: "e.g., RX 7900 XTX, Ryzen 9 7950X, Ubuntu 24.04, kernel 6.12"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: Output of `rigtop --diagnose`
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What worked and what looked wrong?
+      description: Mention temps, utilization %, VRAM size, power draw, fan RPM, process attribution, or layout issues.
+    validations:
+      required: true

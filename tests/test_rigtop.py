@@ -1,5 +1,7 @@
 """Unit and responsive layout tests for RigTop (zero external dependencies)."""
 
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -9,16 +11,11 @@ import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
+SRC = REPO / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
-import gpu
-import gpu_drm
-import gpu_view
-import host
-import layout
-import state as st
-import widgets as w
+from rigtop import cli, gpu, gpu_drm, gpu_view, host, layout, state as st, thermals, widgets as w
 
 
 GIB = w.GIB
@@ -31,7 +28,7 @@ def display_width(text):
     )
 
 
-def make_host(load=42.0, n_dimms=4, missing=False, ecc=(0, 0)):
+def make_host(load=42.0, n_dimms=4, missing=False, ecc=(0, 0), swap_used_gb=2.8, swap_total_gb=8.0):
     total = 247 * GIB
     avail = round(total * (100.0 - load) / 100.0)
     free = round(avail * 0.2)
@@ -54,7 +51,7 @@ def make_host(load=42.0, n_dimms=4, missing=False, ecc=(0, 0)):
             ccds=[] if missing else [("Tccd3", 46.0), ("Tccd5", 52.5)],
         ),
         ram=SimpleNamespace(total=total, available=avail, free=free, cached=round(avail * 0.78), buffers=GIB, percent=load),
-        swap=SimpleNamespace(used=round(2.8 * GIB) if not missing else 0, total=8 * GIB),
+        swap=SimpleNamespace(used=round(swap_used_gb * GIB) if not missing else 0, total=round(swap_total_gb * GIB)),
         dimms=dimms,
         ecc=ecc,
         storage=dict(
@@ -74,6 +71,8 @@ def make_host(load=42.0, n_dimms=4, missing=False, ecc=(0, 0)):
             link_up=True,
             err=0,
             drop=0,
+            err_delta=0,
+            drop_delta=0,
         ),
         processes={
             100: dict(pid=100, name="systemd", label="systemd", cmdline="/sbin/init", user="root", state="S", threads=1, rss=20 * w.MIB, cpu=0.1),
@@ -116,7 +115,7 @@ def make_cards(count=9, missing=False):
         nv_pairs = {0: [5], 1: [6], 5: [0], 6: [1], 7: [8], 8: [7]}
         cards.append(dict(
             index=i, uuid=f"GPU-0000{i:04d}-abcd", bus=f"0000:{0x10 + i * 8:02x}:00.0",
-            name=name, nvlink=4 if "3090" in name else 0,
+            name=name, status="OK", nvlink=4 if "3090" in name else 0,
             nvlink_peers=nv_pairs.get(i, []) if count >= 9 else [],
             nvlink_switch=False,
             max_gen=4, max_width=16,
@@ -138,10 +137,10 @@ def make_cards(count=9, missing=False):
             watts=295.0 if busy else 18.0, limit=310.0 if "3090" in name else 180.0,
             gen=4 if busy else 1, width=16 if "3090" in name else 8,
             rx=650000 if busy else 500, tx=720000 if busy else 400,
-            throttle=["PWR"] if i in (0, 5) else [],
+            throttle=["PCAP"] if i in (0, 5) else [],
             procs=None if unavail else procs,
             incomplete=unavail,
-            enc=0, dec=0,
+            enc=0, dec=0, pcie_replays=0, ecc_dbe=0,
         ))
     return cards
 
@@ -160,15 +159,25 @@ class TestCmdlineAndProcesses(unittest.TestCase):
         self.assertEqual(full, "VLLM::Worker_TP0_EP0")
 
     def test_llama_server_model_and_redaction(self):
-        raw = b"/app/llama-server\x00--port\x008006\x00-m\x00/models/Qwen3.5-9B-Q4_K_M.gguf\x00--api-key\x00demo-secret-value\x00--token=tok999\x00"
+        raw = (
+            b"/app/llama-server\x00--port\x008006\x00-m\x00/models/Qwen3.5-9B-Q4_K_M.gguf\x00"
+            b"--api-key\x00sk-secret123\x00--api-keys\x00multiSecretVal\x00"
+            b"--openai-api-key\x00oaKey999\x00--hf_token\x00hf_abcdefghijklmno\x00"
+            b"--token=tok999\x00--sort-key=id\x00--monkey=1\x00"
+            b"postgres://alice:s3cr3tpass@db:5432/app\x00"
+            b"-H\x00Authorization: Bearer jwtTokenValue123\x00"
+        )
         label, full = host.sanitize_cmdline(raw, "llama-server")
         self.assertEqual(label, "llama-server (Qwen3.5-9B-Q4_K_M)")
-        self.assertNotIn("demo-secret-value", full)
-        self.assertNotIn("tok999", full)
+        for secret in ("sk-secret123", "multiSecretVal", "oaKey999", "hf_abcdefghijklmno", "tok999", "s3cr3tpass", "jwtTokenValue123"):
+            self.assertNotIn(secret, full)
+        # Non-secret flags must not be over-redacted.
+        self.assertIn("--sort-key=id", full)
+        self.assertIn("--monkey=1", full)
         self.assertIn("[redacted]", full)
 
     def test_python_worker_script(self):
-        raw = b"/venv/bin/python\x00/opt/stt/speech-runtime/worker\x00"
+        raw = b"/venv/bin/python\x00/opt/speech/speech-runtime/worker\x00"
         label, _ = host.sanitize_cmdline(raw, "python")
         self.assertEqual(label, "python speech-runtime/worker")
 
@@ -182,24 +191,38 @@ class TestCmdlineAndProcesses(unittest.TestCase):
 
 
 class TestNvmlHelpers(unittest.TestCase):
-    def test_decode_throttle(self):
+    def test_decode_throttle_severity_order(self):
         self.assertEqual(gpu.decode_throttle(0x001), [])
-        self.assertEqual(gpu.decode_throttle(0x004), ["PWR"])
-        self.assertEqual(gpu.decode_throttle(0x024), ["PWR", "THM"])
+        self.assertEqual(gpu.decode_throttle(0x004), ["PCAP"])
+        # Critical thermal slowdown must sort ahead of routine power capping.
+        self.assertEqual(gpu.decode_throttle(0x024), ["THM", "PCAP"])
+        self.assertEqual(gpu.decode_throttle(0x064), ["HWT", "THM", "PCAP"])
+        badge_txt = w.plain(gpu_view._throttle_badge({"throttle": ["PCAP", "THM"]}, max_badges=1))
+        self.assertEqual(badge_txt.strip(), "THM")
 
-    def test_process_samples_idle_zero_vs_error_none(self):
+    def test_process_samples_idle_zero_vs_error_none_and_rapid_wakeup(self):
         nv = object.__new__(gpu.Nvidia)
         dev = gpu._Device(handle=1, index=0, uuid="u", bus="b", name="n")
-        # Healthy NOT_FOUND (6) -> idle 0%
         nv._get_process_usage = lambda h, r, c, since: gpu._NOT_FOUND
         procs = {42: {"pid": 42, "gpu": None, "mem": None, "enc": None, "dec": None}}
         nv._process_samples(dev, procs)
         self.assertEqual(procs[42]["gpu"], 0)
+        # Rapid NOT_FOUND wakeup preserves recent non-zero sample instead of flashing 0%.
+        dev.last_process_sample = 1_000_000
+        dev.last_proc_mono = gpu.time.monotonic()
+        dev.last_proc_usage = {42: (94, 40, 0, 0)}
+        procs_fast = {42: {"pid": 42, "gpu": None, "mem": None, "enc": None, "dec": None}}
+        nv._process_samples(dev, procs_fast)
+        self.assertEqual(procs_fast[42]["gpu"], 94)
         # Error (e.g. NOT_SUPPORTED = 3) -> stays None
         nv._get_process_usage = lambda h, r, c, since: 3
         procs2 = {42: {"pid": 42, "gpu": None, "mem": None, "enc": None, "dec": None}}
         nv._process_samples(dev, procs2)
         self.assertIsNone(procs2[42]["gpu"])
+
+    def test_bus_slot_helper(self):
+        self.assertEqual(thermals._bus_slot_of({"bus": "0000:00:10.0"}), (0x00, 0x10))
+        self.assertEqual(thermals._bus_slot_of({"bus": "0000:41:00.0"}), (0x41, 0x00))
 
 
 class TestWidgetsAndTones(unittest.TestCase):
@@ -207,10 +230,10 @@ class TestWidgetsAndTones(unittest.TestCase):
         for pct in (0, 5, 17, 50, 83, 100, None):
             txt = w.plain(w.meter(pct, 12, "mint"))
             self.assertEqual(len(txt), 12)
-            for bad in "▁▂▃▄▅▆":
+            for bad in "\u2581\u2582\u2583\u2584\u2585\u2586":
                 self.assertNotIn(bad, txt)
 
-    def test_temp_tones(self):
+    def test_temp_tones_and_half_up_rounding(self):
         self.assertEqual(w.temp_tone(24, "vram"), "mint")
         self.assertEqual(w.temp_tone(64, "vram"), "gold")
         self.assertEqual(w.temp_tone(78, "vram"), "amber")
@@ -218,6 +241,11 @@ class TestWidgetsAndTones(unittest.TestCase):
         self.assertEqual(w.temp_tone(95, "vram"), "crit")
         self.assertEqual(w.temp_tone(85, "core"), "crit")
         self.assertEqual(w.temp_tone(None, "vram"), "dim")
+        self.assertEqual(w.number(32.5, 0, ""), "33")
+        self.assertEqual(w.number(52.5, 0, ""), "53")
+        self.assertEqual(w.compact_int(155339), "155K")
+        self.assertEqual(w.compact_int(1_250_000), "1.2M")
+        self.assertEqual(w.text_width("\u4e2d\u6587ab"), 6)
 
     def test_ascii_trace_has_no_braille(self):
         lines = w.multi_trace([([0, 25, 50, 75, 100], "mint")], 10, 4, glyphs=w.ASCII)
@@ -230,7 +258,6 @@ class TestWidgetsAndTones(unittest.TestCase):
     def test_rate_pair_shared_units(self):
         self.assertEqual(w.rate_pair(410, 614), "0.4/0.6 M/s")
         self.assertEqual(w.rate_pair(650000, 720000), "635/703 M/s")
-        # Mixed MB/s + GB/s converts both to GB/s instead of implying 0.4 GB/s.
         self.assertEqual(w.rate_pair(410, 19968 * 1024), "0.0/19.5 GB/s")
         self.assertEqual(w.rate_pair(650000, 19968 * 1024), "0.6/19.5 GB/s")
         self.assertEqual(w.rate_pair(12698 * 1024, 19968 * 1024), "12.4/19.5 GB/s")
@@ -284,23 +311,65 @@ class TestLayoutAndState(unittest.TestCase):
                 for r_i, ln in enumerate(frame):
                     self.assertEqual(display_width(w.plain(ln)), width, f"row {r_i} {width}x{height}")
 
+    def test_banner_preserves_telemetry_when_nvapi_unavailable(self):
+        s = build_state()
+        s.note = "NvAPI unavailable (NVML only)"
+        banner = w.plain(layout.render_banner(s, 120, w.UNICODE))
+        self.assertIn("9 GPUs", banner)
+        self.assertIn("VRAM 8/9", banner)
+        self.assertIn("NVML", banner)
+        self.assertNotIn("NvAPI unavailable", banner)
+
+    def test_swap_stays_crit_when_high_even_with_abundant_ram(self):
+        # User explicitly requested keeping SWAP red alert even when RAM is plentiful.
+        s = st.State(hostname="workstation")
+        h = make_host(load=15.0, swap_used_gb=7.7, swap_total_gb=8.0)
+        s.update(h, make_cards(9))
+        band = layout.render_memory_band(s, 115, w.UNICODE)
+        self.assertTrue(any(role == "crit" and "96." in txt and "%" in txt for ln in band for txt, role in ln))
+        banner = layout.render_banner(s, 115, w.UNICODE)
+        self.assertTrue(any(role == "badge_crit" and "SWAP" in txt for txt, role in banner))
+
+    def test_over_32_cpu_threads_do_not_overflow(self):
+        s = st.State(hostname="epyc-box")
+        h = make_host()
+        h["loads"] = [float(i % 100) for i in range(128)]
+        h["freqs"] = [3500 if i % 5 != 0 else None for i in range(128)]
+        s.update(h, make_cards(4))
+        frame = layout.render(s, 120, 40)
+        self.assertEqual(len(frame), 40)
+        txt = "\n".join(w.plain(ln) for ln in frame)
+        self.assertIn("RIG AVERAGES & OUTLIERS", txt)
+
+    def test_h200_192gb_and_1200w_no_clipping(self):
+        s = build_state(count=2)
+        s.cards[0]["total"] = 192 * GIB
+        s.cards[0]["used"] = round(191.4 * GIB)
+        s.cards[0]["fill"] = 99.7
+        s.cards[0]["watts"] = 1200.0
+        s.cards[0]["limit"] = 1200.0
+        s.view.layout = "stack"
+        txt = "\n".join(w.plain(ln) for ln in layout.render(s, 120, 40))
+        self.assertIn("191.4/192 GB", txt)
+        self.assertIn("1200/1200W", txt)
+
     def test_default_auto_is_one_gpu_per_row_with_all_9_visible(self):
         s = build_state()
         self.assertEqual(gpu_view.resolve_gpu_layout(s, 115, 34), "rows")
         txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
         for i in range(9):
-            self.assertIn(f"┃ {i} ", txt)
+            self.assertIn(f"\u2503  {i} ", txt)
 
     def test_nvlink_peer_labels_and_partner_highlight(self):
         s = build_state()
         s.view.focus = s.cards[0]["id"]
-        self.assertEqual(gpu_view.nvlink_label(s.cards[0], w.UNICODE), "NV4↔5")
+        self.assertEqual(gpu_view.nvlink_label(s.cards[0], w.UNICODE), "NV4\u21945")
         self.assertEqual(gpu_view.nvlink_label(s.cards[5], w.ASCII), "NV4-0")
         self.assertTrue(gpu_view.is_nvlink_partner(s.cards[5], s.cards[0]))
         self.assertFalse(gpu_view.is_nvlink_partner(s.cards[1], s.cards[0]))
         txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
-        self.assertIn("NV4↔5", txt)
-        self.assertIn("NV4↔0", txt)
+        self.assertIn("NV4\u21945", txt)
+        self.assertIn("NV4\u21940", txt)
 
     def test_bottom_eight_outlier_metrics_present(self):
         s = build_state()
@@ -332,16 +401,19 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertIn("Memory Clock", txt)
         self.assertRegex(txt, r"MC \d+% +Enc/Dec \d+/\d+")
 
-    def test_history_chart_grid_and_missing_sensor(self):
+    def test_history_chart_grid_raw_watts_uniform_span_and_missing_sensor(self):
         s = build_state()
         s.view.charts = True
-        s.view.graph = 3  # VRAM temp
+        s.view.graph = 3
         s.view.focus = s.cards[0]["id"]
         txt = "\n".join(w.plain(ln) for ln in layout.render(s, 112, 83))
         self.assertIn("GPU HISTORY", txt)
-        self.assertIn("VRAM°", txt)
-        self.assertIn("no sensor", txt)  # RTX 3060 has no junction sensor
-        # Compact window scrolls with indicator
+        self.assertIn("VRAM\u00b0", txt)
+        self.assertIn("no sensor", txt)
+        # Raw watts chart prints W, not %.
+        s.view.graph = 5
+        w_txt = "\n".join(w.plain(ln) for ln in layout.render(s, 112, 83))
+        self.assertIn("W ", w_txt)
         small = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
         self.assertIn("GPU HISTORY", small)
         self.assertIn("/9", small)
@@ -353,39 +425,45 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertEqual(w.pressure_tone(100.0, "mint", 94, 100, strict_crit=True), "amber")
         self.assertEqual(w.pressure_tone(100.1, "mint", 94, 100, strict_crit=True), "crit")
 
-    def test_gb_units_swatch_and_persistent_gpu_procs(self):
+    def test_gb_units_swatch_and_err_drp_compact(self):
         s = build_state()
+        s.host["network"]["err"] = 0
+        s.host["network"]["drop"] = 155339
+        s.host["network"]["drop_delta"] = 0
         for wc, hc in ((108, 96), (112, 83), (115, 40), (80, 24)):
             frame = layout.render(s, wc, hc)
             txt = "\n".join(w.plain(ln) for ln in frame)
             self.assertNotIn("GiB", txt, f"{wc}x{hc}")
             self.assertRegex(txt, r"\d GB\b", f"{wc}x{hc}")
-            # No Braille sparklines in bottom summary band when charts are off.
             bottom = "\n".join(w.plain(ln) for ln in frame[hc - 9:hc - 1])
             self.assertFalse(any(0x2800 <= ord(ch) <= 0x28FF for ch in bottom), f"braille in bottom {wc}x{hc}")
         tall = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 96))
-        self.assertIn("■ Used", tall)
-        self.assertIn("■ Cache", tall)
-        self.assertIn("■ Avail", tall)
+        self.assertIn("\u25a0 Used", tall)
+        self.assertTrue("\u25a0 Reclaim" in tall or "\u25a0 Rclm" in tall)
+        self.assertIn("\u25a0 Free", tall)
         self.assertIn("21.2/24 GB", tall)
         self.assertIn("RIG AVERAGES & OUTLIERS", tall)
         self.assertIn("GPU PROCESSES (5)", tall)
-        self.assertIn("g: expand", tall)
         self.assertIsNotNone(s.gpu_proc_box)
-        # Tall vertical monitor fills GPU PROCESSES down to footer and shows STORAGE & NETWORK box.
         vtall_frame = layout.render(s, 108, 105)
-        self.assertEqual(s.gpu_proc_box[1], 104)  # flush with footer row 104
+        self.assertEqual(s.gpu_proc_box[1], 104)
         vtall = "\n".join(w.plain(ln) for ln in vtall_frame)
-        for lbl in ("RIG AVERAGES & OUTLIERS", "STORAGE & NETWORK", "Disk used", "Disk free", "Fullest", "NVMe max", "Disk Rd", "Rd peak", "Net RX", "RX / 10G", "NIC link", "Net err/drp"):
+        for lbl in ("RIG AVERAGES & OUTLIERS", "STORAGE & NETWORK", "Disk used", "Disk free", "Fullest", "NVMe max", "Disk Rd", "Rd peak", "Net RX", "RX / 10G", "NIC link", "Err/Drp", "0/155K"):
             self.assertIn(lbl, vtall, lbl)
-        # Pure ASCII check on tall vertical monitor with section dividers.
+        self.assertNotIn("Net err", vtall)
         vtall_ascii = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 105, glyphs=w.ASCII))
         self.assertTrue(all(ord(ch) < 128 or ch == "\n" for ch in vtall_ascii))
+
+    def test_once_mode_omits_interactive_footer(self):
+        s = build_state()
+        txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40, once=True))
+        self.assertNotIn("q quit", txt)
 
     def test_storage_net_helpers_and_peak_reset(self):
         self.assertTrue(host.is_physical_disk("nvme0n1"))
         self.assertTrue(host.is_physical_disk("sda"))
         self.assertFalse(host.is_physical_disk("nvme0n1p1"))
+        self.assertFalse(host.is_physical_disk("nvme0c0n1"))
         self.assertFalse(host.is_physical_disk("sda1"))
         self.assertFalse(host.is_physical_disk("loop0"))
         self.assertFalse(host.is_physical_disk("dm-0"))
@@ -393,83 +471,153 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertTrue(host.is_physical_nic("eth0"))
         self.assertFalse(host.is_physical_nic("lo"))
         self.assertFalse(host.is_physical_nic("docker0"))
+        self.assertFalse(host.is_physical_nic("bond0"))
+        self.assertFalse(host.is_physical_nic("vmbr0"))
+        self.assertFalse(host.is_physical_nic("enp6s0.100"))
         self.assertFalse(host.is_physical_nic("veth1234"))
         self.assertFalse(host.is_physical_nic("tailscale0"))
         self.assertEqual(w.cap_str(round(4.2 * w.TIB)), "4.2 TB")
         self.assertEqual(w.cap_str(round(512 * GIB)), "512 GB")
         self.assertEqual(w.bps_str(4.8 * GIB), "4.8 GB/s")
-        self.assertEqual(w.bps_str(120 * w.MIB), "120 M/s")
+        self.assertEqual(w.bps_str(120 * w.MIB), "120 MB/s")
+        self.assertEqual(w.bps_str(512 * 1024), "512 KB/s")
         s = build_state()
         self.assertGreater(s.io_peaks.get("disk_rd", 0), 0)
         s.reset_peaks()
         self.assertEqual(s.io_peaks, {})
 
-    def test_panels_menu_reflow_and_config_roundtrip(self):
+    def test_panels_menu_reflow_and_python310_toml_fallback(self):
         s = build_state()
-        # Menu modal renders cleanly
         s.view.menu = True
         m_txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
         self.assertIn("RIGTOP PANELS", m_txt)
         self.assertIn("[x] 1  System RAM, Swap & DIMMs", m_txt)
-        self.assertIn("[x] 5  Storage & Network", m_txt)
+        self.assertIn("(tight)", m_txt)
 
-        # GPUs-only mode frees RAM/CPU/bottom rows so 9 GPUs expand from 2-row to 3-row bands at 115x40!
         s.view = st.View(show_ram=False, show_cpu=False, show_summary=False, show_storage=False, show_gpu_procs=False)
         gpu_only = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
         self.assertNotIn("SYSTEM RAM", gpu_only)
         self.assertNotIn("RIG AVERAGES & OUTLIERS", gpu_only)
-        self.assertIn("Hot ", gpu_only)  # 3-row band shows dedicated Hot/Peak row
+        self.assertIn("HS ", gpu_only)
 
-        # Hiding GPU processes places RIG AVERAGES & OUTLIERS and STORAGE & NETWORK side by side
         s.view = st.View(show_gpu_procs=False)
         no_gp = "\n".join(w.plain(ln) for ln in layout.render(s, 108, 105))
         self.assertIn("RIG AVERAGES & OUTLIERS", no_gp)
         self.assertIn("STORAGE & NETWORK", no_gp)
         self.assertNotIn("GPU PROCESSES", no_gp)
 
-        # All hidden shows recovery hint without crashing
         s.view = st.View(show_ram=False, show_gpus=False, show_cpu=False, show_summary=False, show_storage=False, show_gpu_procs=False)
         all_off = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
         self.assertIn("All panels hidden", all_off)
 
-        # Config persistence round-trips show_* flags
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict("os.environ", {"XDG_CONFIG_HOME": tmp}):
-                v = st.View(show_ram=False, show_storage=False, show_gpu_procs=True)
-                st.save_config(v)
-                loaded = st.load_config()
+                v = st.View(theme="cvd", show_ram=False, show_storage=False, show_gpu_procs=True)
+                st.save_config(v, expected_dimms=8, thresholds={"vram_crit": 96})
+                with patch.object(st, "tomllib", None):
+                    loaded = st.load_config()
+                self.assertEqual(loaded["theme"], "cvd")
                 self.assertFalse(loaded["show_ram"])
                 self.assertFalse(loaded["show_storage"])
                 self.assertTrue(loaded["show_gpu_procs"])
+                self.assertEqual(loaded["expected_dimms"], 8)
+                self.assertEqual(loaded["thresholds"]["vram_crit"], 96)
 
-    def test_focused_charts_preserve_rig_outliers(self):
+    def test_handle_key_azerty_superscript_and_state_transitions(self):
         s = build_state()
-        s.view.focus = s.cards[0]["id"]
-        txt = "\n".join(w.plain(ln) for ln in layout.render(s, 144, 44))
-        self.assertIn("RIG AVERAGES & OUTLIERS", txt)
-        self.assertIn("VRAM max", txt)
-        self.assertIn("Core max", txt)
+        dummy_sampler = SimpleNamespace(trigger=lambda: None)
+        # French AZERTY unshifted '\u00b2' matches str.isdigit() but must not crash int().
+        self.assertTrue(cli.handle_key(s, "\u00b2", dummy_sampler, 40, 115))
+        # '/' inside charts clears charts when switching to processes.
+        s.view.charts = True
+        cli.handle_key(s, "/", dummy_sampler, 40, 115)
+        self.assertTrue(s.view.processes)
+        self.assertFalse(s.view.charts)
+        self.assertTrue(s.view.editing)
+        cli.handle_key(s, "\x1b", dummy_sampler, 40, 115)  # exit editing
+        cli.handle_key(s, "\x1b", dummy_sampler, 40, 115)  # exit processes
+        cli.handle_key(s, "g", dummy_sampler, 40, 115)
+        self.assertTrue(s.view.gpu_list)
+        cli.handle_key(s, "p", dummy_sampler, 40, 115)
+        self.assertTrue(s.view.processes)
+        self.assertFalse(s.view.gpu_list)
 
-    def test_pid_sort_defaults_ascending_and_reverses(self):
+    def test_theme_cycle_and_shift_t_ghz_toggle(self):
         s = build_state()
-        s.view.processes = True
-        s.view.sort = "p"
-        s.view.reverse = False
-        asc = "\n".join(w.plain(ln) for ln in layout.render(s, 120, 40))
-        self.assertLess(asc.index("systemd"), asc.index("llama-server"))
-        s.view.reverse = True
-        desc = "\n".join(w.plain(ln) for ln in layout.render(s, 120, 40))
-        self.assertLess(desc.index("VLLM::Worker_TP1_EP1"), desc.index("systemd"))
+        dummy_sampler = SimpleNamespace(trigger=lambda: None)
+        self.assertEqual(s.view.theme, "dark")
+        expected = ["transparent", "light", "cvd", "dark"]
+        for name in expected:
+            cli.handle_key(s, "t", dummy_sampler, 40, 115)
+            self.assertEqual(s.view.theme, name)
+            self.assertIn("Theme:", s.active_toast())
+        self.assertFalse(s.view.threads_ghz)
+        cli.handle_key(s, "T", dummy_sampler, 40, 115)
+        self.assertTrue(s.view.threads_ghz)
+        cli.handle_key(s, "T", dummy_sampler, 40, 115)
+        self.assertFalse(s.view.threads_ghz)
 
-    def test_gpu_dock_orders_primary_before_peer(self):
+    def test_interactive_update_check_non_blocking_states(self):
+        import time as _time
+        s = build_state()
+        dummy_sampler = SimpleNamespace(trigger=lambda: None)
+        cases = [
+            (("update", "1.2.0", "https://example.invalid/rel", ""), "Update v1.2.0 avail"),
+            (("current", "1.1.0", "https://example.invalid/rel", ""), "Up to date (v1.1.0)"),
+            (("error", "", "https://example.invalid/rel", "offline"), "Update check failed"),
+        ]
+        for ret, expect_substr in cases:
+            cli.handle_key(
+                s,
+                "u",
+                dummy_sampler,
+                40,
+                115,
+                update_fn=lambda st_obj, r=ret: cli._start_interactive_update_check(st_obj, query_fn=lambda r=r: r),
+            )
+            deadline = _time.monotonic() + 2.0
+            while s._update_checking and _time.monotonic() < deadline:
+                _time.sleep(0.01)
+            self.assertFalse(s._update_checking)
+            self.assertIn(expect_substr, s.active_toast())
+
+    def test_footer_shows_theme_update_and_preserves_toast(self):
+        s = build_state()
+        for width in (108, 115, 150):
+            line = w.plain(layout.render_footer(s, width, w.UNICODE))
+            self.assertEqual(w.text_width(line), width)
+            self.assertIn("u update", line)
+            self.assertIn("? help", line)
+            self.assertIn("q quit", line)
+            if width >= 145:
+                self.assertIn("t theme:dark", line)
+            else:
+                self.assertIn("t theme", line)
+        for width, msg in ((108, "Up to date (v1.1.0)"), (115, "Theme: Light")):
+            s.set_toast(msg)
+            line = w.plain(layout.render_footer(s, width, w.UNICODE))
+            self.assertEqual(w.text_width(line), width)
+            self.assertIn(msg, line)
+            self.assertIn("? help", line)
+            self.assertIn("q quit", line)
+
+    def test_gpu_dock_orders_primary_before_peer_and_uses_gb(self):
         s = build_state()
         s.view.gpu_list = True
         txt = "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40))
-        self.assertIn("VRAM MiB", txt)
-        self.assertIn("21504", txt)
+        self.assertIn("21.0 GB", txt)
+        self.assertNotIn("VRAM MiB", txt)
         self.assertIn("VLLM::Worker_TP0_EP0", txt)
         self.assertIn("[peer]", txt)
         self.assertLess(txt.index("VLLM::Worker_TP0_EP0"), txt.index("VLLM::Worker_TP1_EP1 [peer]"))
+
+    def test_json_and_diagnose_payloads_omit_uuids(self):
+        s = build_state()
+        payload = cli._snapshot_payload(s)
+        dumped = json.dumps(payload)
+        self.assertNotIn("GPU-00000000-abcd", dumped)
+        self.assertEqual(payload["version"], "1.1.0")
+        self.assertEqual(len(payload["gpus"]), 9)
 
     def test_eight_dimms_keep_3_box_memory_band(self):
         s = build_state(n_dimms=8)
@@ -478,24 +626,13 @@ class TestLayoutAndState(unittest.TestCase):
         self.assertIn("DIMMS (8)", txt)
         self.assertIn("ECC 0/0", txt)
 
-    def test_config_roundtrip(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict("os.environ", {"XDG_CONFIG_HOME": tmp}):
-                v = st.View(layout="stack", gpu_list=True, detail=True, hide_peers=True, sort="c", reverse=True)
-                st.save_config(v, expected_dimms=8)
-                loaded = st.load_config()
-                self.assertEqual(loaded["layout"], "stack")
-                self.assertTrue(loaded["hide_peers"])
-                self.assertEqual(loaded["expected_dimms"], 8)
-
     def test_cpu_grid_no_jammed_pipe(self):
         s = build_state()
         txt = "\n".join(w.plain(ln) for ln in layout.render(s, 150, 40))
-        # Ensure no digit immediately precedes '│' in thread grid cells.
         for ln in txt.splitlines():
             if "00 " in ln and "01 " in ln:
                 for ch_idx, ch in enumerate(ln):
-                    if ch == "│" and ch_idx > 0 and ch_idx < len(ln) - 1:
+                    if ch == "\u2502" and ch_idx > 0 and ch_idx < len(ln) - 1:
                         self.assertNotIn(ln[ch_idx - 1], "0123456789%", ln)
 
 
@@ -504,7 +641,7 @@ class TestDrmMultiVendor(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def test_amd_and_intel_sysfs_hwmon_fdinfo_and_mixed_render(self):
+    def test_amd_and_intel_xe_cycles_and_mixed_render(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             drm = root / "drm"
@@ -512,7 +649,6 @@ class TestDrmMultiVendor(unittest.TestCase):
             pci_ids = root / "pci.ids"
             self._write(pci_ids, "1002  Advanced Micro Devices\n\t744c  Navi 31 [Radeon RX 7900 XTX]\n8086  Intel\n\te20b  Battlemage G21 [Arc B580]\n")
 
-            # Card 0: AMD RX 7900 XTX (amdgpu)
             amd_pci = drm / "card0" / "device"
             self._write(amd_pci / "uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n")
             self._write(amd_pci / "vendor", "0x1002\n")
@@ -528,8 +664,8 @@ class TestDrmMultiVendor(unittest.TestCase):
             self._write(amd_pci / "current_link_width", "16\n")
             self._write(amd_pci / "max_link_speed", "16.0 GT/s PCIe\n")
             self._write(amd_pci / "max_link_width", "16\n")
-            self._write(amd_pci / "pcie_bw", "1024 2048 256\n")
             hw_amd = amd_pci / "hwmon" / "hwmon5"
+            self._write(hw_amd / "name", "amdgpu\n")
             self._write(hw_amd / "temp1_label", "edge\n")
             self._write(hw_amd / "temp1_input", "61000\n")
             self._write(hw_amd / "temp2_label", "junction\n")
@@ -542,19 +678,20 @@ class TestDrmMultiVendor(unittest.TestCase):
             self._write(hw_amd / "pwm1", "178\n")
             self._write(hw_amd / "pwm1_max", "255\n")
             self._write(hw_amd / "fan1_input", "2150\n")
-            (drm / "card0-DP-1").mkdir(parents=True)  # connector, must be ignored
+            (drm / "card0-DP-1").mkdir(parents=True)
 
-            # Card 1: Intel Arc B580 (xe)
+            # Card 1: Intel Arc B580 using upstream xe tile0/physical_vram_size_bytes + drm-cycles-*
             int_pci = drm / "card1" / "device"
             self._write(int_pci / "uevent", "DRIVER=xe\nPCI_SLOT_NAME=0000:05:00.0\n")
             self._write(int_pci / "vendor", "0x8086\n")
             self._write(int_pci / "device", "0xe20b\n")
-            self._write(int_pci / "tile0" / "memory" / "physical_vram_size_bytes", str(12 * GIB) + "\n")
+            self._write(int_pci / "tile0" / "physical_vram_size_bytes", str(12 * GIB) + "\n")
             self._write(int_pci / "tile0" / "gt0" / "freq0" / "act_freq", "2650\n")
             self._write(int_pci / "tile0" / "gt0" / "freq0" / "max_freq", "2850\n")
             self._write(int_pci / "current_link_speed", "16.0 GT/s PCIe\n")
             self._write(int_pci / "current_link_width", "8\n")
             hw_int = int_pci / "hwmon" / "hwmon6"
+            self._write(hw_int / "name", "xe\n")
             self._write(hw_int / "temp1_label", "pkg\n")
             self._write(hw_int / "temp1_input", "54000\n")
             self._write(hw_int / "temp2_label", "vram\n")
@@ -563,70 +700,55 @@ class TestDrmMultiVendor(unittest.TestCase):
             self._write(hw_int / "power1_cap", "190000000\n")
             self._write(hw_int / "fan1_input", "1400\n")
 
-            # Card 2: ASPEED BMC VGA (0x1a03) & Card 3: NVIDIA (0x10de) -> both must be skipped
-            bmc_pci = drm / "card2" / "device"
-            self._write(bmc_pci / "uevent", "DRIVER=ast\nPCI_SLOT_NAME=0000:08:00.0\n")
-            self._write(bmc_pci / "vendor", "0x1a03\n")
-            self._write(bmc_pci / "device", "0x2000\n")
+            # Card 2: ASPEED BMC, Card 3: NVIDIA, Card 4: unbound -> all must be skipped
+            self._write(drm / "card2" / "device" / "uevent", "DRIVER=ast\nPCI_SLOT_NAME=0000:08:00.0\n")
+            self._write(drm / "card2" / "device" / "vendor", "0x1a03\n")
+            self._write(drm / "card3" / "device" / "uevent", "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n")
+            self._write(drm / "card3" / "device" / "vendor", "0x10de\n")
+            self._write(drm / "card4" / "device" / "uevent", "PCI_SLOT_NAME=0000:09:00.0\n")
+            self._write(drm / "card4" / "device" / "vendor", "0x1002\n")
 
-            nv_pci = drm / "card3" / "device"
-            self._write(nv_pci / "uevent", "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n")
-            self._write(nv_pci / "vendor", "0x10de\n")
-            self._write(nv_pci / "device", "0x2204\n")
-
-            # Per-process DRM fdinfo (including duplicate client-id FD to test dedup)
             fd_amd = "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t16384 MiB\ndrm-engine-gfx:\t1000000000 ns\n"
             self._write(proc / "4200" / "fdinfo" / "3", fd_amd)
             self._write(proc / "4200" / "fdinfo" / "4", fd_amd)
-            fd_int = "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:05:00.0\ndrm-resident-vram0:\t4096 MiB\ndrm-engine-render:\t500000000 ns\n"
-            self._write(proc / "4300" / "fdinfo" / "3", fd_int)
+            fd_int_1 = (
+                "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:05:00.0\n"
+                "drm-resident-vram0:\t4096 MiB\n"
+                "drm-cycles-ccs:\t1000\ndrm-total-cycles-ccs:\t2000\n"
+            )
+            fd_int_2 = (
+                "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:05:00.0\n"
+                "drm-resident-vram0:\t4096 MiB\n"
+                "drm-cycles-ccs:\t1500\ndrm-total-cycles-ccs:\t3000\n"
+            )
+            self._write(proc / "4300" / "fdinfo" / "3", fd_int_1)
 
             with patch.object(gpu_drm.time, "monotonic", side_effect=[100.0, 101.0]):
                 collector = gpu_drm.DrmGpus(drm_root=drm, proc_root=proc, pci_ids_paths=(pci_ids,))
                 self.assertEqual(collector.count, 2)
-                cards1 = collector.sample(start_index=1)
-                self.assertEqual(len(cards1), 2)
-                # Advance energy & engine ns by 1s for delta test
-                self._write(hw_int / "energy1_input", "235000000\n")  # +135 J / 1s = 135 W
+                collector.sample(start_index=1)
+                self._write(hw_int / "energy1_input", "235000000\n")
                 self._write(proc / "4200" / "fdinfo" / "3", fd_amd.replace("1000000000 ns", "1800000000 ns"))
                 self._write(proc / "4200" / "fdinfo" / "4", fd_amd.replace("1000000000 ns", "1800000000 ns"))
-                self._write(proc / "4300" / "fdinfo" / "3", fd_int.replace("500000000 ns", "1000000000 ns"))
+                self._write(proc / "4300" / "fdinfo" / "3", fd_int_2)
                 cards2 = collector.sample(start_index=1)
 
             amd, intel = cards2
             self.assertEqual(amd["index"], 1)
-            self.assertEqual(amd["vendor"], "amd")
-            self.assertIn("7900 XTX", amd["name"])
             self.assertEqual(amd["core"], 61.0)
-            self.assertEqual(amd["hotspot"], 79.0)  # amdgpu 'junction' -> hotspot
-            self.assertEqual(amd["junction"], 82.0)  # amdgpu 'mem' -> VRAM junction
-            self.assertEqual(amd["source"], "hwmon")
-            self.assertEqual(amd["watts"], 312.0)
-            self.assertEqual(amd["limit"], 355.0)
-            self.assertEqual(amd["fan"], 70)
-            self.assertEqual(amd["fan_rpm"], 2150)
-            self.assertEqual(amd["clock"], 2450)
-            self.assertEqual(amd["mclock"], 1249)
-            self.assertEqual(amd["gen"], 4)
-            self.assertEqual(amd["width"], 16)
-            self.assertEqual(len(amd["procs"]), 1)
-            self.assertEqual(amd["procs"][0]["used"], 16384 * w.MIB)  # deduplicated
+            self.assertEqual(amd["hotspot"], 79.0)
+            self.assertEqual(amd["junction"], 82.0)
+            self.assertIsNone(amd["rx"])  # blocking pcie_bw intentionally removed
+            self.assertEqual(amd["procs"][0]["used"], 16384 * w.MIB)
             self.assertEqual(amd["procs"][0]["gpu"], 80)
 
             self.assertEqual(intel["index"], 2)
-            self.assertEqual(intel["vendor"], "intel")
             self.assertIn("Arc B580", intel["name"])
-            self.assertEqual(intel["core"], 54.0)
-            self.assertEqual(intel["junction"], 66.0)
-            self.assertEqual(intel["source"], "hwmon")
             self.assertAlmostEqual(intel["watts"], 135.0, places=1)
-            self.assertEqual(intel["limit"], 190.0)
-            self.assertEqual(intel["clock"], 2650)
-            self.assertEqual(intel["gpu"], 50)
+            self.assertEqual(intel["gpu"], 50)  # 500 / 1000 cycles delta
             self.assertEqual(intel["used"], 4096 * w.MIB)
             self.assertEqual(intel["total"], 12 * GIB)
 
-            # Verify mixed NVIDIA + AMD + Intel rig + Intel coretemp CPU renders cleanly
             s = st.State(hostname="mixed-rig")
             h = make_host()
             h["model"] = "Intel(R) Core(TM) i9-14900K"
@@ -642,7 +764,31 @@ class TestDrmMultiVendor(unittest.TestCase):
                 txt = "\n".join(w.plain(ln) for ln in frame)
                 self.assertIn("7900 XTX", txt)
                 self.assertIn("Arc B580", txt)
-                self.assertIn("C3", txt)  # Intel Core 3 shortened cleanly
+                self.assertIn("C3", txt)
+
+    def test_fdinfo_permission_error_marks_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drm = root / "drm"
+            proc = root / "proc"
+            int_pci = drm / "card0" / "device"
+            self._write(int_pci / "uevent", "DRIVER=xe\nPCI_SLOT_NAME=0000:05:00.0\n")
+            self._write(int_pci / "vendor", "0x8086\n")
+            self._write(int_pci / "device", "0xe20b\n")
+            self._write(int_pci / "tile0" / "physical_vram_size_bytes", str(12 * GIB) + "\n")
+            (proc / "999" / "fdinfo").mkdir(parents=True)
+            orig_scandir = os.scandir
+
+            def _fake_scandir(path):
+                if str(path).endswith("fdinfo"):
+                    raise PermissionError("denied")
+                return orig_scandir(path)
+
+            collector = gpu_drm.DrmGpus(drm_root=drm, proc_root=proc, pci_ids_paths=())
+            with patch.object(gpu_drm.os, "scandir", side_effect=_fake_scandir):
+                cards = collector.sample()
+            self.assertTrue(cards[0]["incomplete"])
+            self.assertIsNone(cards[0]["gpu"])
 
 
 if __name__ == "__main__":

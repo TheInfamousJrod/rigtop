@@ -1,0 +1,33 @@
+# Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
+pkgname=rigtop
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Single-screen, read-only Linux terminal monitor for multi-GPU rigs (NVIDIA, AMD, Intel)"
+arch=('any')
+url="https://github.com/TheInfamousJrod/rigtop"
+license=('Apache-2.0')
+depends=('python>=3.10' 'python-psutil')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=(
+  'nvidia-utils: NVIDIA GPU telemetry via NVML and optional NvAPI'
+  'pciutils: AMD/Intel GPU model names from pci.ids'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  python -m unittest discover -s tests -v
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  python -m installer --destdir="${pkgdir}" dist/*.whl
+  install -Dm644 packaging/rigtop.1 "${pkgdir}/usr/share/man/man1/rigtop.1"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

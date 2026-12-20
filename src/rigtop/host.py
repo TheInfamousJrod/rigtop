@@ -1,8 +1,9 @@
-"""Linux CPU, memory, DIMM, ECC, and process telemetry."""
+"""Linux CPU, memory, DIMM, ECC, storage, network, and process telemetry."""
 
 from functools import lru_cache
 import os
 from pathlib import Path
+import platform
 import re
 import time
 
@@ -17,28 +18,49 @@ except ImportError:
     psutil = None
 
 
-_SECRET_FLAGS = frozenset({
-    "--api-key", "--apikey", "--api_key", "--token", "--access-token",
-    "--auth-token", "--hf-token", "--huggingface-token", "--bearer",
-    "--password", "--passwd", "--pass", "--secret", "--client-secret",
-    "--key", "--auth", "-k",
-})
-_SECRET_ASSIGN = re.compile(
-    r"(?i)^(--?[a-z0-9_-]*(?:key|token|secret|pass(?:word|wd)?|auth)|"
-    r"[a-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH))=(.+)$"
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)^--?(?:[a-z0-9_-]*[-_])?"
+    r"(?:api[-_]?keys?|tokens?|secrets?|pass(?:word|wd)?|auth|cred(?:ential)?s?|bearer)"
+    r"$"
 )
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)^(--?(?:[a-z0-9_-]*[-_])?(?:api[-_]?keys?|tokens?|secrets?|pass(?:word|wd)?|auth|cred(?:ential)?s?|bearer)|"
+    r"(?:[a-z0-9_]*_)?(?:API_?KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|AUTH|CREDENTIALS?))=(.+)$"
+)
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@\s/]+)@")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(authorization:\s*(?:bearer|basic|token)\s+|x-api-key:\s*)(\S+)"
+)
+_RAW_TOKEN_RE = re.compile(r"\b(?:hf_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,})\b")
 _MODEL_FLAGS = frozenset({"-m", "--model", "--model-path", "--served-model-name"})
 _DIMM_STALE_LIMIT = 2
 _PEER_MAX_BYTES = 512 * (1 << 20)
 _PRIMARY_MIN_BYTES = 1 << 30
 _DISK_SPACE_TTL = 10.0
-_PART_DISK_RE = re.compile(r"^(?:nvme\d+n\d+p\d+|(?:sd|hd|vd|xvd)[a-z]+\d+|mmcblk\d+p\d+)$")
+_BOOT_MOUNT_MIN_BYTES = 2 * (1 << 30)
+_PART_DISK_RE = re.compile(
+    r"^(?:nvme\d+n\d+p\d+|nvme\d+c\d+n\d+(?:p\d+)?|(?:sd|hd|vd|xvd)[a-z]+\d+|mmcblk\d+p\d+)$"
+)
 _SKIP_DISK_PREFIXES = ("loop", "ram", "zram", "dm-", "md", "sr", "fd")
 _SKIP_NIC_PREFIXES = (
-    "lo", "docker", "br-", "veth", "virbr", "tailscale", "wg",
+    "lo", "docker", "br-", "br", "vmbr", "bond", "team", "veth", "virbr",
+    "lxcbr", "incusbr", "podman", "vboxnet", "tailscale", "zt", "wg",
     "tun", "tap", "cni", "flannel", "cali", "kube", "sit", "gre", "ip6tnl",
 )
 _SKIP_FSTYPES = frozenset({"squashfs", "tmpfs", "devtmpfs", "overlay", "proc", "sysfs", "autofs"})
+
+
+def require_psutil():
+    """Raise a clear installation error when psutil is missing."""
+    if psutil is None:
+        raise SystemExit(
+            "rigtop requires psutil.\n"
+            "Install it with one of:\n"
+            "  sudo apt install python3-psutil\n"
+            "  sudo dnf install python3-psutil\n"
+            "  sudo pacman -S python-psutil\n"
+            "  pip install psutil"
+        )
 
 
 def read_text(path):
@@ -103,12 +125,24 @@ def nvme_sensors():
 def is_physical_disk(name):
     if not name or name.startswith(_SKIP_DISK_PREFIXES):
         return False
-    return not _PART_DISK_RE.match(name)
+    if _PART_DISK_RE.match(name):
+        return False
+    hidden_path = Path(f"/sys/block/{name}/hidden")
+    if hidden_path.exists() and read_text(hidden_path) == "1":
+        return False
+    return True
 
 
 def is_physical_nic(name):
-    if not name or name == "lo":
+    if not name or name == "lo" or "." in name:
         return False
+    net_dir = Path(f"/sys/class/net/{name}")
+    if net_dir.is_dir():
+        if (net_dir / "bonding").exists() or (net_dir / "bridge").exists():
+            return False
+        if not (net_dir / "device").exists():
+            return False
+        return True
     return not name.startswith(_SKIP_NIC_PREFIXES)
 
 
@@ -120,7 +154,7 @@ def _nic_link_mbps(iface):
         val = int(txt)
     except ValueError:
         return None
-    if val <= 0 or val == 65535 or val > 400000:
+    if val <= 0 or val == 65535 or val > 1_600_000:
         return None
     return val
 
@@ -177,6 +211,21 @@ def read_uptime():
         return None
 
 
+def _detect_cpu_model():
+    cpuinfo = read_text("/proc/cpuinfo")
+    for key in ("model name", "Model", "Hardware"):
+        for line in cpuinfo.splitlines():
+            if line.startswith(key) and ":" in line:
+                val = line.partition(":")[2].strip()
+                if val:
+                    return val
+    dt_model = read_text("/sys/firmware/devicetree/base/model").rstrip("\x00").strip()
+    if dt_model:
+        return dt_model
+    mach = platform.machine()
+    return f"{mach} CPU" if mach else "CPU"
+
+
 @lru_cache(maxsize=256)
 def username(uid):
     if pwd is None:
@@ -191,6 +240,13 @@ def _clean(text):
     return "".join(ch if " " <= ch <= "~" else "?" for ch in text)
 
 
+def _scrub_inline_secrets(tok):
+    tok = _URL_CRED_RE.sub(r"\1:[redacted]@", tok)
+    tok = _HEADER_SECRET_RE.sub(r"\1[redacted]", tok)
+    tok = _RAW_TOKEN_RE.sub("[redacted]", tok)
+    return tok
+
+
 def _redact_tokens(tokens):
     out = []
     hide_next = False
@@ -199,16 +255,15 @@ def _redact_tokens(tokens):
             out.append("[redacted]")
             hide_next = False
             continue
-        low = tok.lower()
-        if low in _SECRET_FLAGS and tok != "-k":
+        if _SECRET_FLAG_RE.match(tok):
             out.append(tok)
             hide_next = True
             continue
-        m = _SECRET_ASSIGN.match(tok)
+        m = _SECRET_ASSIGN_RE.match(tok)
         if m:
             out.append(f"{m.group(1)}=[redacted]")
             continue
-        out.append(tok)
+        out.append(_scrub_inline_secrets(tok))
     return out
 
 
@@ -221,6 +276,29 @@ def _short_path(path):
     if len(parts) >= 2 and name in ("worker", "worker.py", "main.py", "server.py", "app.py", "run.py", "index.js"):
         return f"{parts[-2]}/{name}"
     return name
+
+
+def _extract_model_port(args):
+    model = served = port = None
+    for i, tok in enumerate(args):
+        if tok == "--served-model-name" and i + 1 < len(args):
+            served = args[i + 1]
+        elif tok.startswith("--served-model-name="):
+            served = tok.split("=", 1)[1]
+        elif tok in _MODEL_FLAGS and i + 1 < len(args) and model is None:
+            model = _short_path(args[i + 1])
+        elif tok.startswith(("--model=", "--model-path=")) and model is None:
+            model = _short_path(tok.split("=", 1)[1])
+        elif tok == "--port" and i + 1 < len(args) and port is None:
+            port = args[i + 1]
+        elif tok.startswith("--port=") and port is None:
+            port = tok.split("=", 1)[1]
+    tag = served or model
+    if tag:
+        for ext in (".gguf", ".safetensors", ".pt", ".bin"):
+            if tag.endswith(ext):
+                tag = tag[:-len(ext)]
+    return tag, port
 
 
 def sanitize_cmdline(raw, comm):
@@ -242,22 +320,8 @@ def sanitize_cmdline(raw, comm):
         return head, full
 
     exe = _short_path(head) if "/" in head else head.split()[0]
-    model = None
-    served = None
-    for i, tok in enumerate(args):
-        if tok == "--served-model-name" and i + 1 < len(args):
-            served = args[i + 1]
-        elif tok.startswith("--served-model-name="):
-            served = tok.split("=", 1)[1]
-        elif tok in _MODEL_FLAGS and i + 1 < len(args) and model is None:
-            model = _short_path(args[i + 1])
-        elif tok.startswith(("--model=", "--model-path=")) and model is None:
-            model = _short_path(tok.split("=", 1)[1])
-    tag = served or model
+    tag, _ = _extract_model_port(args)
     if tag:
-        for ext in (".gguf", ".safetensors", ".pt", ".bin"):
-            if tag.endswith(ext):
-                tag = tag[:-len(ext)]
         return f"{exe} ({tag})", full
 
     if re.match(r"^python(\d+(\.\d+)*)?$", exe) and args:
@@ -275,6 +339,66 @@ def sanitize_cmdline(raw, comm):
     return exe or fallback, full
 
 
+def _read_status_uid(pid, fallback_uid):
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as sf:
+            for line in sf:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1])
+                    break
+    except OSError:
+        pass
+    return fallback_uid
+
+
+def _read_cgroup_tag(pid):
+    try:
+        txt = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in txt.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        cg = parts[2]
+        m = re.search(r"docker-([0-9a-f]{12})[0-9a-f]*\.scope", cg)
+        if m:
+            return f"d:{m.group(1)[:6]}"
+        m = re.search(r"/([A-Za-z0-9_.-]+)\.service\b", cg)
+        if m:
+            svc = m.group(1)
+            if svc not in ("user", "init", "session", "dbus", "sshd", "systemd-journald"):
+                return svc[:14]
+    return ""
+
+
+def _read_ancestor_hint(ppid):
+    """Walk up to 2 ancestor PIDs to inherit --served-model-name / -m / --port for vLLM workers."""
+    cur = ppid
+    for _ in range(2):
+        if cur <= 1:
+            break
+        try:
+            with open(f"/proc/{cur}/cmdline", "rb") as cf:
+                raw = cf.read(4096)
+            parts = [p.decode(errors="replace").strip() for p in raw.split(b"\x00") if p.strip()]
+            tag, port = _extract_model_port(parts[1:]) if len(parts) > 1 else (None, None)
+            if tag or port:
+                tag = _clean(tag) if tag else None
+                port = _clean(port) if port else None
+                if tag and port:
+                    return f"{tag} :{port}"
+                return tag or f":{port}"
+            with open(f"/proc/{cur}/stat", "rb") as sf:
+                _, _, rest = sf.read().rpartition(b")")
+            cur = int(rest.split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
 def _list_pids():
     try:
         return [int(name) for name in os.listdir("/proc") if name.isdigit()]
@@ -290,6 +414,7 @@ class Processes:
         self.page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
         self.previous = {}  # (pid, starttime) -> (ticks, monotonic_ts)
         self.cmd_cache = {}
+        self.hint_cache = {}
 
     def sample(self, mode="all", pids=None):
         """Return (rows_dict, total_pid_count).
@@ -311,9 +436,10 @@ class Processes:
             try:
                 with open(f"/proc/{pid}/stat", "rb") as file:
                     raw = file.read()
-                    uid = os.fstat(file.fileno()).st_uid
+                    fstat_uid = os.fstat(file.fileno()).st_uid
                 comm, _, rest = raw.rpartition(b")")
                 fields = rest.split()  # starts at field 3 (state)
+                ppid = int(fields[1])
                 key = (pid, fields[19])
                 live_keys.add(key)
                 cur_ticks = int(fields[11]) + int(fields[12])
@@ -327,7 +453,9 @@ class Processes:
                 if pid == os.getpid():
                     label = cmdline = "rigtop"
                     name = "rigtop"
+                    uid = fstat_uid
                 else:
+                    uid = _read_status_uid(pid, fstat_uid)
                     cached = self.cmd_cache.get(key)
                     if cached is None:
                         try:
@@ -338,6 +466,13 @@ class Processes:
                             cached = (safe, safe)
                         self.cmd_cache[key] = cached
                     label, cmdline = cached
+                    if mode == "pids" and "Worker" in label and "(" not in label:
+                        hint = self.hint_cache.get(key)
+                        if hint is None:
+                            hint = _read_ancestor_hint(ppid) or _read_cgroup_tag(pid)
+                            self.hint_cache[key] = hint
+                        if hint:
+                            label = f"{label} ({hint})"
                 rows[pid] = dict(
                     pid=pid, name=_clean(name), label=label, cmdline=cmdline,
                     user=username(uid), state=fields[0].decode(errors="replace"),
@@ -348,11 +483,13 @@ class Processes:
         if mode == "all":
             self.previous = next_prev
             self.cmd_cache = {k: v for k, v in self.cmd_cache.items() if k in live_keys}
+            self.hint_cache = {k: v for k, v in self.hint_cache.items() if k in live_keys}
         elif mode == "pids":
             self.previous = next_prev
             if len(self.cmd_cache) > 1024:
                 live_pids = set(all_pids)
                 self.cmd_cache = {k: v for k, v in self.cmd_cache.items() if k[0] in live_pids}
+                self.hint_cache = {k: v for k, v in self.hint_cache.items() if k[0] in live_pids}
                 self.previous = {k: v for k, v in self.previous.items() if k[0] in live_pids}
         return rows, total
 
@@ -394,23 +531,50 @@ def _cpu_deltas(prev_list, curr_list):
 
 
 class Host:
-    def __init__(self):
-        self.model = next(
-            (s.partition(":")[2].strip() for s in read_text("/proc/cpuinfo").splitlines()
-             if s.startswith("model name")),
-            "CPU",
-        )
+    def __init__(self, eager_procs=False):
+        require_psutil()
+        self.model = _detect_cpu_model()
         self.cores = psutil.cpu_count(logical=False)
         self.cpu_paths, self.ram_paths = sensors()
         self.nvme_paths = nvme_sensors()
         self._dimm_cache = {}
         self.procs = Processes()
-        self.procs.sample(mode="all")
+        if eager_procs:
+            self.procs.sample(mode="all")
         self._prev_times = psutil.cpu_times(percpu=True)
-        self._prev_disk_io = None  # (ts, read_bytes, write_bytes)
-        self._prev_net_io = None   # (ts, rx_bytes, tx_bytes)
+        self._prev_disk_io = None
+        self._prev_net_io = None
+        self._prev_err = None
+        self._prev_drop = None
+        self._err_session = 0
+        self._drop_session = 0
         self._space_cache = None
         self._space_ts = 0.0
+        # Prime disk/net baselines immediately so the first real sample (including --once)
+        # computes live transfer rates instead of returning 0.0 MB/s.
+        now = time.monotonic()
+        self._sample_disk_io(now)
+        self._sample_net(now)
+
+    def diagnose(self):
+        try:
+            disks = sorted(n for n in (psutil.disk_io_counters(perdisk=True) or {}) if is_physical_disk(n))
+        except OSError:
+            disks = []
+        try:
+            nics = sorted(n for n in (psutil.net_io_counters(pernic=True) or {}) if is_physical_nic(n))
+        except OSError:
+            nics = []
+        return {
+            "cpu_model": self.model,
+            "physical_cores": self.cores,
+            "cpu_temp_sensors": len(self.cpu_paths),
+            "dimm_temp_sensors": len(self.ram_paths),
+            "nvme_temp_sensors": len(self.nvme_paths),
+            "ecc_exposed": read_ecc() is not None,
+            "physical_disks": disks,
+            "physical_nics": nics,
+        }
 
     def _sample_disk_space(self, now):
         if self._space_cache is not None and (now - self._space_ts) < _DISK_SPACE_TTL:
@@ -418,6 +582,8 @@ class Host:
         used_tot = free_tot = size_tot = 0
         fullest_pct = None
         fullest_mount = ""
+        fallback_pct = None
+        fallback_mount = ""
         seen_devs = set()
         found = False
         try:
@@ -425,12 +591,14 @@ class Host:
         except OSError:
             parts = []
         for p in parts:
-            if not p.device or not p.device.startswith("/dev/") or p.device.startswith("/dev/loop"):
+            fstype = (p.fstype or "").lower()
+            if fstype in _SKIP_FSTYPES:
                 continue
-            if (p.fstype or "").lower() in _SKIP_FSTYPES:
+            is_zfs = fstype == "zfs"
+            if not is_zfs and (not p.device or not p.device.startswith("/dev/") or p.device.startswith("/dev/loop")):
                 continue
             try:
-                real_dev = os.path.realpath(p.device)
+                real_dev = p.device if is_zfs else os.path.realpath(p.device)
             except OSError:
                 real_dev = p.device
             if real_dev in seen_devs:
@@ -446,9 +614,16 @@ class Host:
             used_tot += u.used
             free_tot += u.free
             size_tot += u.total
-            if fullest_pct is None or u.percent > fullest_pct:
+            if fallback_pct is None or u.percent > fallback_pct:
+                fallback_pct = u.percent
+                fallback_mount = p.mountpoint
+            # Skip tiny /boot or /boot/efi partitions from "Fullest" unless nothing else exists.
+            is_tiny_boot = p.mountpoint.startswith("/boot") and u.total < _BOOT_MOUNT_MIN_BYTES
+            if not is_tiny_boot and (fullest_pct is None or u.percent > fullest_pct):
                 fullest_pct = u.percent
                 fullest_mount = p.mountpoint
+        if fullest_pct is None:
+            fullest_pct, fullest_mount = fallback_pct, fallback_mount
         res = dict(
             used=used_tot if found else None,
             free=free_tot if found else None,
@@ -477,17 +652,20 @@ class Host:
         prev = self._prev_disk_io
         self._prev_disk_io = (now, rd_tot, wr_tot)
         if prev is None:
-            return 0.0, 0.0
+            return None, None
         dt = now - prev[0]
         if dt <= 0.05:
-            return 0.0, 0.0
+            return None, None
         return max(0, rd_tot - prev[1]) / dt, max(0, wr_tot - prev[2]) / dt
 
     def _sample_net(self, now):
         try:
             counters = psutil.net_io_counters(pernic=True) or {}
         except OSError:
-            return dict(rx_bps=None, tx_bps=None, link_mbps=None, link_up=False, err=None, drop=None)
+            return dict(
+                rx_bps=None, tx_bps=None, link_mbps=None, link_up=False,
+                err=None, drop=None, err_delta=0, drop_delta=0,
+            )
         try:
             stats_map = psutil.net_if_stats() or {}
         except OSError:
@@ -510,16 +688,30 @@ class Host:
                 mbps = _nic_link_mbps(iface)
                 if mbps is None:
                     st_i = stats_map.get(iface)
-                    if st_i and 0 < st_i.speed <= 400000 and st_i.speed != 65535:
+                    if st_i and 0 < st_i.speed <= 1_600_000 and st_i.speed != 65535:
                         mbps = st_i.speed
                 if mbps is not None and (best_mbps is None or mbps > best_mbps):
                     best_mbps = mbps
         if not found:
-            return dict(rx_bps=None, tx_bps=None, link_mbps=None, link_up=False, err=None, drop=None)
+            return dict(
+                rx_bps=None, tx_bps=None, link_mbps=None, link_up=False,
+                err=None, drop=None, err_delta=0, drop_delta=0,
+            )
+        err_delta = 0
+        drop_delta = 0
+        if self._prev_err is not None and err_tot > self._prev_err:
+            err_delta = err_tot - self._prev_err
+            self._err_session += err_delta
+        if self._prev_drop is not None and drop_tot > self._prev_drop:
+            drop_delta = drop_tot - self._prev_drop
+            self._drop_session += drop_delta
+        self._prev_err = err_tot
+        self._prev_drop = drop_tot
+
         prev = self._prev_net_io
         self._prev_net_io = (now, rx_tot, tx_tot)
         if prev is None or (now - prev[0]) <= 0.05:
-            rx_bps = tx_bps = 0.0
+            rx_bps = tx_bps = None
         else:
             dt = now - prev[0]
             rx_bps = max(0, rx_tot - prev[1]) / dt
@@ -527,6 +719,8 @@ class Host:
         return dict(
             rx_bps=rx_bps, tx_bps=tx_bps, link_mbps=best_mbps,
             link_up=any_up, err=err_tot, drop=drop_tot,
+            err_delta=err_delta, drop_delta=drop_delta,
+            err_session=self._err_session, drop_session=self._drop_session,
         )
 
     def _sample_dimms(self):
@@ -555,7 +749,8 @@ class Host:
             breakdown = dict(user=0.0, system=0.0, iowait=0.0, irq=0.0)
         self._prev_times = curr_times
         try:
-            freqs = [f.current for f in psutil.cpu_freq(percpu=True) or [] if f.current > 0]
+            raw_freqs = psutil.cpu_freq(percpu=True) or []
+            freqs = [f.current if (f and f.current > 0) else None for f in raw_freqs]
         except (OSError, NotImplementedError):
             freqs = []
         try:
@@ -570,12 +765,23 @@ class Host:
         storage = dict(space, rd_bps=rd_bps, wr_bps=wr_bps, nvme_max=max(nvme_vals) if nvme_vals else None)
         network = self._sample_net(now)
         return dict(
-            model=self.model, cores=self.cores, loads=loads, cpu=cpu, breakdown=breakdown,
-            freqs=freqs, loadavg=loadavg, uptime=read_uptime(),
-            temps=cpu_temps(self.cpu_paths), ram=psutil.virtual_memory(),
-            swap=psutil.swap_memory(), dimms=self._sample_dimms(), ecc=read_ecc(),
-            storage=storage, network=network,
-            processes=processes, proc_count=proc_count,
+            model=self.model,
+            cores=self.cores,
+            cpu=cpu,
+            loads=loads,
+            breakdown=breakdown,
+            freqs=freqs,
+            loadavg=loadavg,
+            uptime=read_uptime(),
+            temps=cpu_temps(self.cpu_paths),
+            ram=psutil.virtual_memory(),
+            swap=psutil.swap_memory(),
+            dimms=self._sample_dimms(),
+            ecc=read_ecc(),
+            storage=storage,
+            network=network,
+            processes=processes,
+            proc_count=proc_count,
         )
 
 
