@@ -39,3 +39,24 @@ Description: Single-screen, read-only Linux terminal monitor for multi-GPU rigs
  RAM, ECC, DIMM temperatures, Storage & Network, and process views in one
  SSH session with no root required.
 
+Package: rigtop
+Version: 1.2.0
+Architecture: all
+Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
+Installed-Size: 352
+Depends: python3 (>= 3.10), python3-psutil
+Recommends: pci.ids | pciutils
+Filename: pool/main/r/rigtop/rigtop_1.2.0_all.deb
+Size: 68802
+MD5sum: c99e540ef422734cad09ffc8d15df201
+SHA1: 3d28afdaf79ba7e82a448d0d31a812b1b945f771
+SHA256: 8b25bb9ae84547ed77fdf05fc9b915b65bd3e4f676696526fcb4bfdfe5a612a5
+Section: utils
+Priority: optional
+Homepage: https://github.com/TheInfamousJrod/rigtop
+Description: Single-screen, read-only Linux terminal monitor for multi-GPU rigs
+ Displays NVIDIA, AMD, and Intel GPU telemetry (including rootless GeForce
+ VRAM junction temperatures and NVLink peer pairing) alongside CPU, system
+ RAM, ECC, DIMM temperatures, Storage & Network, and process views in one
+ SSH session with no root required.
+
