@@ -289,6 +289,8 @@ def _extract_model_port(args):
             model = _short_path(args[i + 1])
         elif tok.startswith(("--model=", "--model-path=")) and model is None:
             model = _short_path(tok.split("=", 1)[1])
+        elif tok == "serve" and i + 1 < len(args) and not args[i + 1].startswith("-") and model is None:
+            model = _short_path(args[i + 1])
         elif tok == "--port" and i + 1 < len(args) and port is None:
             port = args[i + 1]
         elif tok.startswith("--port=") and port is None:
@@ -320,13 +322,19 @@ def sanitize_cmdline(raw, comm):
         return head, full
 
     exe = _short_path(head) if "/" in head else head.split()[0]
+    if re.match(r"^python(\d+(\.\d+)*)?$", exe) and args and args[0] == "-m" and len(args) >= 2:
+        tag, port = _extract_model_port(args[2:])
+        if tag:
+            return (f"{exe} ({tag} :{port})" if port else f"{exe} ({tag})", full)
+        if port:
+            return f"python ({args[1]} :{port})", full
+        return f"python -m {args[1]}", full
+
     tag, _ = _extract_model_port(args)
     if tag:
         return f"{exe} ({tag})", full
 
     if re.match(r"^python(\d+(\.\d+)*)?$", exe) and args:
-        if args[0] == "-m" and len(args) >= 2:
-            return f"python -m {args[1]}", full
         script = next((a for a in args if not a.startswith("-")), None)
         if script:
             return f"python {_short_path(script)}", full
@@ -466,7 +474,7 @@ class Processes:
                             cached = (safe, safe)
                         self.cmd_cache[key] = cached
                     label, cmdline = cached
-                    if mode == "pids" and "Worker" in label and "(" not in label:
+                    if mode == "pids" and ("Worker" in label or "EngineCore" in label) and "(" not in label:
                         hint = self.hint_cache.get(key)
                         if hint is None:
                             hint = _read_ancestor_hint(ppid) or _read_cgroup_tag(pid)

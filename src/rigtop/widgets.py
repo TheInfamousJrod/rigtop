@@ -296,6 +296,10 @@ DEFAULT_THRESHOLDS = {
     "dimm_gold": 45.0,
     "dimm_orange": 55.0,
     "dimm_crit": 65.0,
+    "vram_fill_warn": 90.0,
+    "vram_fill_crit": 98.0,
+    "pwr_warn": 94.0,
+    "pwr_crit": 100.0,
 }
 
 
@@ -303,6 +307,11 @@ def _thr(thresholds, key):
     if thresholds and key in thresholds:
         return thresholds[key]
     return DEFAULT_THRESHOLDS[key]
+
+
+def threshold(thresholds, key):
+    """Return configured threshold override or default value."""
+    return _thr(thresholds, key)
 
 
 def temp_tone(deg, kind="core", thresholds=None):
@@ -404,6 +413,26 @@ def block_meter(percent, width, color, glyphs=UNICODE):
     full, half = divmod(min(width * 2, units), 2)
     fill = glyphs.seg_used * full + (glyphs.block_half if half else "")
     rest = glyphs.block_track * max(0, width - len(fill))
+    out = []
+    if fill:
+        out.append((fill, color))
+    if rest:
+        out.append((rest, "track"))
+    return out
+
+
+def vbar_meter(percent, width, color, glyphs=UNICODE):
+    """nvtop-style vertical pipe meter (`|`) with calm empty track."""
+    if width <= 0:
+        return []
+    if percent is None:
+        return [(glyphs.bar_none * width, "track")]
+    clamped = min(100.0, max(0.0, float(percent)))
+    full = min(width, round(clamped * width / 100.0))
+    if clamped > 0 and full == 0:
+        full = 1
+    fill = "|" * full
+    rest = glyphs.block_track * max(0, width - full)
     out = []
     if fill:
         out.append((fill, color))

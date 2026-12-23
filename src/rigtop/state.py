@@ -22,12 +22,14 @@ LAYOUT_LABELS = {
     "grid3": "3x3 Grid",
     "grid2": "2-Col Cards",
 }
-THEMES = ("dark", "transparent", "light", "cvd")
+THEMES = ("dark", "transparent", "light", "cvd", "solid", "nvtop")
 THEME_LABELS = {
     "dark": "Dark",
     "transparent": "Transparent",
     "light": "Light",
     "cvd": "CVD",
+    "solid": "Solid",
+    "nvtop": "nvtop",
 }
 GRAPHS = (
     ("gpu", "Load"),

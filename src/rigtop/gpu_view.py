@@ -22,10 +22,27 @@ from .widgets import (
     temp_pill,
     temp_tone,
     text_width,
+    threshold,
+    vbar_meter,
 )
 
 _SEVERITY_ORDER = {"ERR": 0, "HWT": 1, "HWP": 2, "THM": 3, "HWS": 4, "PCAP": 5}
 _CRIT_BADGES = frozenset({"ERR", "HWT", "HWP", "THM", "HWS"})
+
+
+def _bar_specs(theme, fill_p, w_pct, default_block=False, thresholds=None):
+    """Resolve (gpu, vram, pwr) (label_tone, bar_tone) pairs and meter renderer for the active theme."""
+    if theme == "solid":
+        return (("mint", "mint"), ("blue", "blue"), ("violet", "violet"), block_meter)
+    if theme == "nvtop":
+        return (("mint", "nvbar"), ("blue", "nvbar"), ("violet", "nvbar"), vbar_meter)
+    m_tone = pressure_tone(
+        fill_p, "blue", threshold(thresholds, "vram_fill_warn"), threshold(thresholds, "vram_fill_crit")
+    )
+    p_tone = pressure_tone(
+        w_pct, "mint", threshold(thresholds, "pwr_warn"), threshold(thresholds, "pwr_crit"), strict_crit=True
+    )
+    return (("mint", "mint"), (m_tone, m_tone), (p_tone, p_tone), block_meter if default_block else meter)
 
 
 def short_gpu_name(name, compact=False):
@@ -285,8 +302,9 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
     watts = card.get("watts")
     limit = card.get("limit")
     w_pct = 100.0 * watts / limit if watts is not None and limit else None
-    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
-    m_tone = pressure_tone(fill_p, "blue", 90, 98)
+    (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, p_bar), bar_fn = _bar_specs(
+        state.view.theme, fill_p, w_pct, default_block=False, thresholds=state.thresholds
+    )
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)}"
     link_txt, link_tone = _pcie_text(card, g, prefix="PCIe ")
     rx_tx = rate_pair(card.get("rx"), card.get("tx"), g)
@@ -318,10 +336,10 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         avail_bars = max(4, mid_w - fixed_r1)
         gb = avail_bars // 2
         mb = avail_bars - gb
-        mr1 = (row(("GPU ", "mint")) + meter(gpu_p, gb, "mint", g)
-               + row((number(gpu_p, 0, "%", g).rjust(5), "mint"), (gap_m, "plain"), ("VRAM ", m_tone))
-               + meter(fill_p, mb, m_tone, g)
-               + row((number(fill_p, 0, "%", g).rjust(5), m_tone), (f" {mem_gib}", "plain")))
+        mr1 = (row(("GPU ", g_lbl)) + bar_fn(gpu_p, gb, g_bar, g)
+               + row((number(gpu_p, 0, "%", g).rjust(5), g_lbl), (gap_m, "plain"), ("VRAM ", v_lbl))
+               + bar_fn(fill_p, mb, v_bar, g)
+               + row((number(fill_p, 0, "%", g).rjust(5), v_lbl), (f" {mem_gib}", "plain")))
         mid_rows.append(mr1)
 
         if detail:
@@ -341,7 +359,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         else:
             w_txt = f"{number(watts, 0, '', g):>3}/{number(limit, 0, '', g):<3}W"
             clk_txt = f"{clk:>10} MHz" if mid_w >= 52 else f"{clk:>10}"
-            pieces = [(f" {w_txt}", p_tone), (f"   {clk_txt}", "plain")]
+            pieces = [(f" {w_txt}", p_lbl), (f"   {clk_txt}", "plain")]
             if mid_w >= 46:
                 pieces.append((f"   MC {mc_s:>4}", "dim"))
             if mid_w >= 58:
@@ -353,9 +371,9 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
             tail_len = text_width(plain(row(*pieces)))
             pb_w = min(14, max(0, mid_w - 4 - tail_len - 2))
             if pb_w >= 4:
-                mr2 = row(("PWR ", p_tone)) + meter(w_pct, pb_w, p_tone, g) + row(*pieces)
+                mr2 = row(("PWR ", p_lbl)) + bar_fn(w_pct, pb_w, p_bar, g) + row(*pieces)
             else:
-                mr2 = row(("PWR", p_tone), *pieces)
+                mr2 = row(("PWR", p_lbl), *pieces)
         mid_rows.append(mr2)
 
     else:
@@ -370,10 +388,10 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
         m_sfx = f" {number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s} GB"
         p_sfx = f" {number(w_pct, 0, '%', g):>4}  {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W"
 
-        mr1 = row(("GPU  ", "mint")) + meter(gpu_p, bar_w, "mint", g) + row((g_sfx.ljust(sfx_w), "mint"))
+        mr1 = row(("GPU  ", g_lbl)) + bar_fn(gpu_p, bar_w, g_bar, g) + row((g_sfx.ljust(sfx_w), g_lbl))
         mid_rows.append(mr1)
 
-        mr2 = row(("VRAM ", m_tone)) + meter(fill_p, bar_w, m_tone, g) + row((m_sfx.ljust(sfx_w), m_tone))
+        mr2 = row(("VRAM ", v_lbl)) + bar_fn(fill_p, bar_w, v_bar, g) + row((m_sfx.ljust(sfx_w), v_lbl))
         mid_rows.append(mr2)
 
         meta = row((f"{clk:>10} MHz", "plain"), (f"   MC {mc_s:>4}", "dim"), (f"   {link_txt:<9}", link_tone))
@@ -383,13 +401,13 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
                                     (f"   {rx_tx}   E/D {ed_s}", "plain")))
             else:
                 pwr_col = f"{number(watts, 0, '', g):>3}/{number(limit, 0, '', g):<3}W ({number(w_pct, 0, '%', g):>4})"
-                tail = row((f" {pwr_col}   ", p_tone)) + meta
+                tail = row((f" {pwr_col}   ", p_lbl)) + meta
                 t_len = text_width(plain(tail))
                 pb_w = min(14, max(0, mid_w - 4 - t_len - 1))
                 if pb_w >= 4:
-                    mr3 = row(("PWR ", p_tone)) + meter(w_pct, pb_w, p_tone, g) + tail
+                    mr3 = row(("PWR ", p_lbl)) + bar_fn(w_pct, pb_w, p_bar, g) + tail
                 else:
-                    mr3 = row(("PWR", p_tone)) + tail
+                    mr3 = row(("PWR", p_lbl)) + tail
                 if text_width(plain(mr3)) + 3 + 13 <= mid_w:
                     mr3 += row((f"   {rx_tx:>13}", "dim"))
                 if text_width(plain(mr3)) + 3 + len(f"E/D {ed_s:<5}") <= mid_w:
@@ -400,7 +418,7 @@ def _gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g):
                 meta += row((f"   {rx_tx:>13}", "dim"))
             if text_width(plain(meta)) + 3 + len(f"E/D {ed_s:<5}") <= mid_w:
                 meta += row((f"   E/D {ed_s:<5}", "dim"))
-            mr3 = row(("PWR  ", p_tone)) + meter(w_pct, bar_w, p_tone, g) + row((p_sfx.ljust(sfx_w), p_tone))
+            mr3 = row(("PWR  ", p_lbl)) + bar_fn(w_pct, bar_w, p_bar, g) + row((p_sfx.ljust(sfx_w), p_lbl))
             mid_rows.append(mr3)
             if detail:
                 meta = row((f"UUID {uid}   RX/TX {rx_tx}   E/D {ed_s}   Src ", "dim"), (src, "plain" if card.get("source") else "dim"))
@@ -460,8 +478,6 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     watts = card.get("watts")
     limit = card.get("limit")
     w_pct = 100.0 * watts / limit if watts is not None and limit else None
-    m_tone = pressure_tone(fill_p, "blue", 90, 98)
-    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
     used_s = gib(card.get("used"), g)
     tot_s = number(card["total"] / GIB, 0, "", g) if card.get("total") else g.missing
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)} MHz"
@@ -469,19 +485,21 @@ def _gpu_card_stack(state, card, width, card_h, focused_card, g):
     rx_tx = rate_pair(card.get("rx"), card.get("tx"), g)
     ed_s = f"{number(card.get('enc'), 0, '', g)}/{number(card.get('dec'), 0, '', g)}"
     use_block = inner_h >= 5
-    meter_fn = block_meter if use_block else meter
+    (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, p_bar), meter_fn = _bar_specs(
+        state.view.theme, fill_p, w_pct, default_block=use_block, thresholds=state.thresholds
+    )
     sfx_w = _card_sfx_w(state.cards, compact_left=left_w < 48)
     is_busy = (gpu_p or 0) > 0
 
     def _bar_row(lbl, lbl_tone, pct, bar_tone, suffix):
         sfx = f"{suffix:<{sfx_w}}"[:sfx_w]
         bw = max(6, left_w - 7 - len(sfx) - 2)
-        lbl_style = f"{lbl_tone}_bold" if (use_block and lbl_tone in ("mint", "blue")) else lbl_tone
+        lbl_style = f"{lbl_tone}_bold" if (use_block and lbl_tone in ("mint", "blue", "violet")) else lbl_tone
         return row((f" {lbl:<5} ", lbl_style)) + meter_fn(pct, bw, bar_tone, g) + row(("  " + sfx, lbl_tone))
 
-    r_gpu = _bar_row("GPU", "mint", gpu_p, "mint", f"{number(gpu_p, 0, '%', g):>4}")
-    r_vram = _bar_row("VRAM", m_tone, fill_p, m_tone, f"{number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s} GB")
-    r_pwr = _bar_row("PWR", p_tone, w_pct, p_tone, f"{number(w_pct, 0, '%', g):>4}  {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W")
+    r_gpu = _bar_row("GPU", g_lbl, gpu_p, g_bar, f"{number(gpu_p, 0, '%', g):>4}")
+    r_vram = _bar_row("VRAM", v_lbl, fill_p, v_bar, f"{number(fill_p, 0, '%', g):>4}  {used_s}/{tot_s} GB")
+    r_pwr = _bar_row("PWR", p_lbl, w_pct, p_bar, f"{number(w_pct, 0, '%', g):>4}  {number(watts, 0, '', g)}/{number(limit, 0, '', g)}W")
 
     mid_rows = []
     if mid_w:
@@ -573,15 +591,16 @@ def _gpu_card_grid(state, card, width, card_h, focused_card, g):
     clk = f"{number(card.get('clock'), 0, '', g)}/{number(card.get('mclock'), 0, '', g)}"
     link_txt, link_tone = _pcie_text(card, g)
     pk_j = state.peaks.get((card["id"], "junction"))
-    m_tone = pressure_tone(fill_p, "blue", 90, 98)
-    p_tone = pressure_tone(w_pct, "mint", 94, 100, strict_crit=True)
+    (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, p_bar), bar_fn = _bar_specs(
+        state.view.theme, fill_p, w_pct, default_block=False, thresholds=state.thresholds
+    )
 
     body = []
     pct_txt = number(gpu_p, 0, "%", g).rjust(4)
-    body.append(row((" GPU ", "mint")) + meter(gpu_p, max(4, inner - 11), "mint", g) + row((" " + pct_txt, "mint")))
+    body.append(row((" GPU ", g_lbl)) + bar_fn(gpu_p, max(4, inner - 11), g_bar, g) + row((" " + pct_txt, g_lbl)))
     mem_gib = f"{used_s}/{tot_s} GB"
-    body.append(row((" MEM ", m_tone)) + meter(fill_p, max(4, inner - 12 - len(mem_gib)), m_tone, g)
-                + row((" " + number(fill_p, 0, "%", g).rjust(4), m_tone), (" " + mem_gib, "plain")))
+    body.append(row((" MEM ", v_lbl)) + bar_fn(fill_p, max(4, inner - 12 - len(mem_gib)), v_bar, g)
+                + row((" " + number(fill_p, 0, "%", g).rjust(4), v_lbl), (" " + mem_gib, "plain")))
     ct = temp_tone(core, "core", state.thresholds)
     vt = temp_tone(junc, "vram", state.thresholds)
     c_pill = f"{_pill_mark(ct) or ' '}CORE {number(core, 0, g.deg, g):>3} "
@@ -596,11 +615,11 @@ def _gpu_card_grid(state, card, width, card_h, focused_card, g):
     if inner_h >= 4:
         w_str = f"{number(watts, 0, '', g)}/{number(limit, 0, '', g)}W"
         if inner_h >= 5:
-            body.append(row((" PWR ", p_tone)) + meter(w_pct, max(4, inner - 12 - len(w_str)), p_tone, g)
-                        + row((" " + number(w_pct, 0, "%", g).rjust(4), p_tone), (" " + w_str, "plain")))
+            body.append(row((" PWR ", p_lbl)) + bar_fn(w_pct, max(4, inner - 12 - len(w_str)), p_bar, g)
+                        + row((" " + number(w_pct, 0, "%", g).rjust(4), p_lbl), (" " + w_str, "plain")))
             body.append(row((f" {clk} MHz  F:{number(fan, 0, '%', g)}  ", "plain"), (link_txt, link_tone)))
         else:
-            body.append(row((f" {w_str}", p_tone), (f" F:{number(fan, 0, '%', g)}", "dim"),
+            body.append(row((f" {w_str}", p_lbl), (f" F:{number(fan, 0, '%', g)}", "dim"),
                             (f" {clk} ", "plain"), (link_txt, link_tone)))
     return box(title_l, title_r, body[:inner_h], width, b_tone, g)
 
@@ -702,6 +721,12 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
         link_txt, link_tone = _pcie_text(c, g)
         ct = temp_tone(core, "core", state.thresholds)
         vt = temp_tone(junc, "vram", state.thresholds)
+        (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, _), bar_fn = _bar_specs(
+            state.view.theme, fill_p, w_pct, default_block=False, thresholds=state.thresholds
+        )
+        pwr_tbl_tone = p_lbl if state.view.theme in ("solid", "nvtop") else pressure_tone(
+            w_pct, "plain", threshold(state.thresholds, "pwr_warn"), threshold(state.thresholds, "pwr_crit"), strict_crit=True
+        )
         vals = {
             "model": (clip_text(mdl, model_w - 1, g) + " ", "aqua_bold" if focused else ("border_partner" if partner else "bold")),
             "size": (f"{used_s}/{tot_s}", "blue"),
@@ -710,7 +735,7 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
             "hot": (number(hot, 0, g.deg, g), temp_tone(hot, "hot", state.thresholds)),
             "nv": (nv_txt, "badge_nv_focus" if partner else ("aqua" if c.get("nvlink", 0) > 0 else "dim")),
             "power": (f"{number(c.get('watts'), 0, '', g)}/{number(c.get('limit'), 0, '', g)}" if inner >= 72 else number(c.get("watts"), 0, "W", g),
-                      pressure_tone(w_pct, "plain", 94, 100, strict_crit=True)),
+                      pwr_tbl_tone),
             "fan": (number(c.get("fan"), 0, "", g), "plain"),
             "clocks": (f"{number(c.get('clock'), 0, '', g)}/{number(c.get('mclock'), 0, '', g)}", "plain"),
             "state": (st_txt, st_tone),
@@ -723,12 +748,12 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
         line = []
         for key, _, length in cols:
             if key in ("gpu", "fill") and length >= 8:
-                tone = "mint" if key == "gpu" else pressure_tone(fill_p, "blue", 90, 98)
-                line += row(" ") + meter(c.get(key), length - 6, tone, g)
-                line.append((number(c.get(key), 0, "%", g).rjust(5), tone))
+                l_tone, b_tone = (g_lbl, g_bar) if key == "gpu" else (v_lbl, v_bar)
+                line += row(" ") + bar_fn(c.get(key), length - 6, b_tone, g)
+                line.append((number(c.get(key), 0, "%", g).rjust(5), l_tone))
             elif key in ("gpu", "fill"):
-                tone = "mint" if key == "gpu" else pressure_tone(fill_p, "blue", 90, 98)
-                line.append((number(c.get(key), 0, "%", g).rjust(length), tone))
+                l_tone = g_lbl if key == "gpu" else v_lbl
+                line.append((number(c.get(key), 0, "%", g).rjust(length), l_tone))
             elif key in ("core", "junction"):
                 txt, tone = vals[key]
                 pad_l = max(0, length - text_width(txt))

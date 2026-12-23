@@ -13,7 +13,7 @@
       packages = forAllSystems (pkgs: rec {
         rigtop = pkgs.python3Packages.buildPythonApplication {
           pname = "rigtop";
-          version = "1.1.0";
+          version = "1.2.0";
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.setuptools ];

@@ -32,6 +32,7 @@ from .widgets import (
     stacked_bar,
     temp_tone,
     text_width,
+    threshold,
     uptime_str,
 )
 
@@ -401,13 +402,13 @@ def render_summary_band(state, w, budget, g, once=False):
 
     items = [
         ("GPU avg", "GPU", number(gpu_avg, 1, "%", g), "", "mint"),
-        ("VRAM used", "VRAM", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", 90, 98)),
+        ("VRAM used", "VRAM", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", threshold(state.thresholds, "vram_fill_warn"), threshold(state.thresholds, "vram_fill_crit"))),
         ("CPU load", "CPU", number(cpu_pct, 1, "%", g), "", "violet"),
         ("RAM used", "RAM", number(ram_pct, 1, "%", g), "", pressure_tone(ram_pct, "aqua", 85, 95)),
         ("Core max", "Core^", number(c_max, 0, g.deg + "C", g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core", state.thresholds)),
         ("VRAM max", "VRAM^", number(v_max, 0, g.deg + "C", g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram", state.thresholds)),
         ("CPU temp", f"CPU{g.deg}", number(ct_val, 0, g.deg + "C", g), ct_tag, temp_tone(ct_val, "cpu", state.thresholds)),
-        ("Power / cap", "Pwr%", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", 94, 100, strict_crit=True)),
+        ("Power / cap", "Pwr%", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", threshold(state.thresholds, "pwr_warn"), threshold(state.thresholds, "pwr_crit"), strict_crit=True)),
     ]
 
     inner = w - 2
@@ -473,12 +474,12 @@ def render_summary_box_2col(state, w, g):
     rows_4 = [
         (("GPU avg", number(gpu_avg, 1, "%", g), "", "mint"),
          ("Core max", number(c_max, 0, deg_c, g), f"#{hot_c['index']}" if hot_c else "", temp_tone(c_max, "core", state.thresholds))),
-        (("VRAM used", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", 90, 98)),
+        (("VRAM used", number(vram_pct, 1, "%", g), "", pressure_tone(vram_pct, "blue", threshold(state.thresholds, "vram_fill_warn"), threshold(state.thresholds, "vram_fill_crit"))),
          ("VRAM max", number(v_max, 0, deg_c, g), f"#{hot_v['index']}" if hot_v else "", temp_tone(v_max, "vram", state.thresholds))),
         (("CPU load", number(cpu_pct, 1, "%", g), "", "violet"),
          ("CPU temp", number(ct_val, 0, deg_c, g), ct_tag, temp_tone(ct_val, "cpu", state.thresholds))),
         (("RAM used", number(ram_pct, 1, "%", g), "", pressure_tone(ram_pct, "aqua", 85, 95)),
-         ("Power / cap", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", 94, 100, strict_crit=True))),
+         ("Power / cap", number(pwr_pct, 1, "%", g), "", pressure_tone(pwr_pct, "mint", threshold(state.thresholds, "pwr_warn"), threshold(state.thresholds, "pwr_crit"), strict_crit=True))),
     ]
 
     inner = max(20, w - 2)
@@ -549,8 +550,9 @@ def render_storage_net_box(state, w, g):
 
     if err_c is not None and drp_c is not None:
         ed_txt = f"{compact_int(err_c)}/{compact_int(drp_c)}"
-        # Highlight only active session growth so static historical boot drops stay calm.
-        ed_tone = "crit" if err_d > 0 else ("amber" if drp_d > 0 else "dim")
+        # Highlight errors immediately and drops only on sustained bursts (>= 10/s) so LAN multicast noise stays calm.
+        drop_rate = drp_d / max(0.5, getattr(state, "interval", 1.0))
+        ed_tone = "crit" if err_d > 0 else ("amber" if drop_rate >= 10.0 else "dim")
     else:
         ed_txt, ed_tone = g.missing, "dim"
 
@@ -663,6 +665,7 @@ def render_gpu_process_dock(state, w, budget, g, compact=False):
     """nvidia-smi-style bottom GPU process dock (compact=True for side-by-side persistent pane)."""
     v = state.view
     procs = combined_processes(state.host["processes"], state.cards, expand=True)
+    has_peers = v.hide_peers or any(p.get("peer") for p in procs)
     if v.hide_peers:
         procs = [p for p in procs if not p.get("peer")]
     focus = state.focused_card()
@@ -703,7 +706,14 @@ def render_gpu_process_dock(state, w, budget, g, compact=False):
         can_dn = last < count
         arrows = (g.up if can_up else "") + (g.down if can_dn else "")
         if compact:
-            st = f" {arrows} {first + 1}-{last}/{count}  g: expand " if arrows else " g: expand "
+            peer_hint = "e: peers  " if has_peers else ""
+            if arrows:
+                cand_st = f" {arrows} {first + 1}-{last}/{count}  {peer_hint}g: expand "
+                base_st = f" {arrows} {first + 1}-{last}/{count}  g: expand "
+            else:
+                cand_st = f" {peer_hint}g: expand "
+                base_st = " g: expand "
+            st = cand_st if (has_peers and text_width(plain(tl)) + text_width(cand_st) + 4 <= w) else base_st
         else:
             st = f" {first + 1}-{last} of {count} "
             if arrows:
@@ -878,7 +888,7 @@ def render_process_table(state, w, height, g):
     return box(tl, tr, body, w, "border", g)
 
 
-def render_help_modal(w, g, version="1.1.0"):
+def render_help_modal(w, g, version="1.2.0"):
     mw = min(w - 4, 78)
     inner = mw - 2
     entries = [
@@ -887,7 +897,7 @@ def render_help_modal(w, g, version="1.1.0"):
             ("l", "Cycle GPU layout (Auto/Expanded/Compact/3x3/2-Col)"),
             ("g / G", "Toggle / expand nvidia-smi GPU process dock"),
             ("p / Tab", "Toggle full system process table"),
-            ("t", "Cycle color theme (Dark/Transparent/Light/CVD)"),
+            ("t", "Cycle color theme (Dark/Transp/Light/CVD/Solid/nvtop)"),
             ("Space", "Pause / resume live telemetry updates"),
             ("Esc", "Close active overlay / unwind focus"),
         ]),
@@ -1058,7 +1068,7 @@ def render_footer(state, w, g):
     return fit(spans, max(0, w - pin_w), "keys") + pin_spans
 
 
-def render(state, w, h, glyphs=UNICODE, once=False, version="1.1.0"):
+def render(state, w, h, glyphs=UNICODE, once=False, version="1.2.0"):
     """Render full terminal frame of exactly h lines, each of exact display width w."""
     g = glyphs
     state.gpu_hitboxes = []

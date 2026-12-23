@@ -181,6 +181,38 @@ class TestCmdlineAndProcesses(unittest.TestCase):
         label, _ = host.sanitize_cmdline(raw, "python")
         self.assertEqual(label, "python speech-runtime/worker")
 
+    def test_uvicorn_port_and_vllm_serve_model_extraction(self):
+        raw_uv = b"python\x00-m\x00uvicorn\x00api.src.main:app\x00--host\x000.0.0.0\x00--port\x008880\x00"
+        label_uv, _ = host.sanitize_cmdline(raw_uv, "python")
+        self.assertEqual(label_uv, "python (uvicorn :8880)")
+        tag, port = host._extract_model_port(["serve", "/models/Octen-Embedding-8B", "--port", "8088"])
+        self.assertEqual((tag, port), ("Octen-Embedding-8B", "8088"))
+
+    def test_engine_core_inherits_parent_model_port_hint(self):
+        p = host.Processes()
+        fake_stat = b"4242 (VLLM::EngineCore) R 1000 1 1 0 -1 0 0 0 0 0 10 20 0 0 20 0 4 0 999 0 1000 0 0"
+        fake_cmd = b"VLLM::EngineCore\x00"
+
+        class _FakeProcFile:
+            def __init__(self, data):
+                self._data = data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, n=-1):
+                return self._data
+            def fileno(self):
+                return 0
+
+        with patch.object(host, "_list_pids", return_value=[4242]), \
+             patch.object(host, "_read_status_uid", return_value=0), \
+             patch.object(host, "_read_ancestor_hint", return_value="Octen-Embedding-8B :8088"), \
+             patch.object(os, "fstat", return_value=SimpleNamespace(st_uid=0)), \
+             patch("builtins.open", side_effect=lambda path, *a, **kw: _FakeProcFile(fake_stat if path.endswith("/stat") else fake_cmd)):
+            rows, _ = p.sample(mode="pids", pids={4242})
+        self.assertEqual(rows[4242]["label"], "VLLM::EngineCore (Octen-Embedding-8B :8088)")
+
     def test_peer_context_tagging(self):
         rows = host.combined_processes(make_host()["processes"], make_cards(), expand=True)
         gpu0 = {r["pid"]: r for r in rows if r["devices"] == [0]}
@@ -546,7 +578,7 @@ class TestLayoutAndState(unittest.TestCase):
         s = build_state()
         dummy_sampler = SimpleNamespace(trigger=lambda: None)
         self.assertEqual(s.view.theme, "dark")
-        expected = ["transparent", "light", "cvd", "dark"]
+        expected = ["transparent", "light", "cvd", "solid", "nvtop", "dark"]
         for name in expected:
             cli.handle_key(s, "t", dummy_sampler, 40, 115)
             self.assertEqual(s.view.theme, name)
@@ -557,13 +589,93 @@ class TestLayoutAndState(unittest.TestCase):
         cli.handle_key(s, "T", dummy_sampler, 40, 115)
         self.assertFalse(s.view.threads_ghz)
 
+    def test_solid_and_nvtop_themes_disable_bar_conditional_formatting(self):
+        s = build_state()
+        # Drive card 0 past VRAM crit (99%) and Power crit (101%) while keeping core/vram hot.
+        s.cards[0]["used"] = round(s.cards[0]["total"] * 0.99)
+        s.cards[0]["fill"] = 99.0
+        s.cards[0]["watts"] = 314.0
+        s.cards[0]["limit"] = 310.0
+        s.cards[0]["gpu"] = 85
+        s.cards[0]["core"] = 86
+        s.cards[0]["junction"] = 95
+
+        def _exact_roles(ln, targets):
+            return {r for t, r in ln if t.strip() in targets}
+
+        # Solid theme: distinct fixed colors (mint/blue/violet), solid block bars, zero amber/crit on GPU/VRAM/PWR.
+        s.view.theme = "solid"
+        for lay, width, height in (
+            ("auto", 115, 40),
+            ("auto", 150, 52),
+            ("auto", 108, 105),
+            ("grid3", 120, 42),
+            ("table", 120, 30),
+        ):
+            s.view.layout = lay
+            frame = layout.render(s, width, height)
+            all_roles = {r for ln in frame for _, r in ln}
+            # Thermal pills remain conditional.
+            self.assertIn("tpill_crit", all_roles, f"thermal pill lost in solid {lay} {width}x{height}")
+            if lay == "table":
+                card0_ln = next(ln for ln in frame if "0 3090" in w.plain(ln))
+                self.assertTrue(any("\u2588" in t and r == "mint" for t, r in card0_ln), card0_ln)
+                self.assertTrue(any("\u2588" in t and r == "blue" for t, r in card0_ln), card0_ln)
+                self.assertIn("violet", _exact_roles(card0_ln, {"314/310"}))
+                continue
+            gpu_lbl = "GPU"
+            mem_lbl = "MEM" if lay == "grid3" else "VRAM"
+            gpu_ln = next(ln for ln in frame if f"{gpu_lbl} " in w.plain(ln) and "85%" in w.plain(ln))
+            vram_ln = next(ln for ln in frame if f"{mem_lbl} " in w.plain(ln) and "99%" in w.plain(ln))
+            pwr_ln = next(ln for ln in frame if "PWR " in w.plain(ln) and "314/310W" in w.plain(ln))
+            self.assertTrue(any("\u2588" in t and r == "mint" for t, r in gpu_ln), gpu_ln)
+            self.assertTrue(any("\u2588" in t and r == "blue" for t, r in vram_ln), vram_ln)
+            self.assertTrue(any("\u2588" in t and r == "violet" for t, r in pwr_ln), pwr_ln)
+            self.assertTrue(_exact_roles(gpu_ln, {"GPU", "85%"}) & {"mint", "mint_bold"}, gpu_ln)
+            self.assertTrue(_exact_roles(vram_ln, {mem_lbl, "99%"}) & {"blue", "blue_bold"}, vram_ln)
+            self.assertTrue(_exact_roles(pwr_ln, {"PWR", "314/310W"}) & {"violet", "violet_bold"}, pwr_ln)
+            self.assertFalse(_exact_roles(vram_ln, {mem_lbl, "99%"}) & {"amber", "crit"}, vram_ln)
+            self.assertFalse(_exact_roles(pwr_ln, {"PWR", "314/310W"}) & {"amber", "crit"}, pwr_ln)
+
+        # nvtop theme: distinct fixed labels (mint/blue/violet) + vertical green `|` bars (`nvbar`).
+        s.view.theme = "nvtop"
+        for lay, width, height in (
+            ("auto", 115, 40),
+            ("auto", 150, 52),
+            ("auto", 108, 105),
+            ("grid3", 120, 42),
+            ("table", 120, 30),
+        ):
+            s.view.layout = lay
+            frame = layout.render(s, width, height)
+            all_roles = {r for ln in frame for _, r in ln}
+            self.assertIn("tpill_crit", all_roles, f"thermal pill lost in nvtop {lay} {width}x{height}")
+            if lay == "table":
+                card0_ln = next(ln for ln in frame if "0 3090" in w.plain(ln))
+                self.assertTrue(any("|" in t and r == "nvbar" for t, r in card0_ln), card0_ln)
+                self.assertIn("violet", _exact_roles(card0_ln, {"314/310"}))
+                continue
+            mem_lbl = "MEM" if lay == "grid3" else "VRAM"
+            gpu_ln = next(ln for ln in frame if "GPU " in w.plain(ln) and "85%" in w.plain(ln))
+            vram_ln = next(ln for ln in frame if f"{mem_lbl} " in w.plain(ln) and "99%" in w.plain(ln))
+            pwr_ln = next(ln for ln in frame if "PWR " in w.plain(ln) and "314/310W" in w.plain(ln))
+            for ln, targets, expected_lbl in (
+                (gpu_ln, {"GPU", "85%"}, {"mint", "mint_bold"}),
+                (vram_ln, {mem_lbl, "99%"}, {"blue", "blue_bold"}),
+                (pwr_ln, {"PWR", "314/310W"}, {"violet", "violet_bold"}),
+            ):
+                self.assertTrue(any("|" in t and r == "nvbar" for t, r in ln), ln)
+                roles = _exact_roles(ln, targets)
+                self.assertTrue(roles & expected_lbl, ln)
+                self.assertFalse(roles & {"amber", "crit"}, ln)
+
     def test_interactive_update_check_non_blocking_states(self):
         import time as _time
         s = build_state()
         dummy_sampler = SimpleNamespace(trigger=lambda: None)
         cases = [
             (("update", "1.2.0", "https://example.invalid/rel", ""), "Update v1.2.0 avail"),
-            (("current", "1.1.0", "https://example.invalid/rel", ""), "Up to date (v1.1.0)"),
+            (("current", "1.2.0", "https://example.invalid/rel", ""), "Up to date (v1.2.0)"),
             (("error", "", "https://example.invalid/rel", "offline"), "Update check failed"),
         ]
         for ret, expect_substr in cases:
@@ -593,7 +705,7 @@ class TestLayoutAndState(unittest.TestCase):
                 self.assertIn("t theme:dark", line)
             else:
                 self.assertIn("t theme", line)
-        for width, msg in ((108, "Up to date (v1.1.0)"), (115, "Theme: Light")):
+        for width, msg in ((108, "Up to date (v1.2.0)"), (115, "Theme: Light")):
             s.set_toast(msg)
             line = w.plain(layout.render_footer(s, width, w.UNICODE))
             self.assertEqual(w.text_width(line), width)
@@ -616,8 +728,44 @@ class TestLayoutAndState(unittest.TestCase):
         payload = cli._snapshot_payload(s)
         dumped = json.dumps(payload)
         self.assertNotIn("GPU-00000000-abcd", dumped)
-        self.assertEqual(payload["version"], "1.1.0")
+        self.assertEqual(payload["version"], "1.2.0")
         self.assertEqual(len(payload["gpus"]), 9)
+
+    def test_err_drp_burst_threshold_and_peer_dock_hint(self):
+        s = build_state()
+        s.interval = 1.0
+        # 2 drops/s routine multicast noise stays dim.
+        s.host["network"].update(err=0, drop=208000, err_delta=0, drop_delta=2)
+        box_calm = layout.render_storage_net_box(s, 45, w.UNICODE)
+        ed_calm = [r for ln in box_calm for t, r in ln if "0/208K" in t]
+        self.assertEqual(ed_calm, ["dim"])
+        # >= 10 drops/s burst lights amber.
+        s.host["network"].update(err=0, drop=208012, err_delta=0, drop_delta=12)
+        box_burst = layout.render_storage_net_box(s, 45, w.UNICODE)
+        ed_burst = [r for ln in box_burst for t, r in ln if "0/208K" in t]
+        self.assertEqual(ed_burst, ["amber"])
+        # Any live error lights crit immediately.
+        s.host["network"].update(err=1, drop=208012, err_delta=1, drop_delta=0)
+        box_err = layout.render_storage_net_box(s, 45, w.UNICODE)
+        ed_err = [r for ln in box_err for t, r in ln if "1/208K" in t]
+        self.assertEqual(ed_err, ["crit"])
+        # Compact GPU PROCESSES header surfaces `e: peers` when peer rows exist and width allows.
+        dock_lines = layout.render_gpu_process_dock(s, 62, 12, w.UNICODE, compact=True)
+        self.assertIn("e: peers", w.plain(dock_lines[0]))
+
+    def test_custom_vram_fill_and_power_thresholds(self):
+        s = build_state()
+        s.thresholds.update(vram_fill_warn=96.0, vram_fill_crit=99.5, pwr_warn=99.0, pwr_crit=102.0)
+        s.view.theme = "dark"
+        s.cards[0]["used"] = round(s.cards[0]["total"] * 0.94)
+        s.cards[0]["fill"] = 94.0
+        s.cards[0]["watts"] = 301.0
+        s.cards[0]["limit"] = 310.0  # 97.1%
+        frame = layout.render(s, 115, 40)
+        vram_ln = next(ln for ln in frame if "VRAM " in w.plain(ln) and "94%" in w.plain(ln))
+        pwr_ln = next(ln for ln in frame if "PWR " in w.plain(ln) and "301/310W" in w.plain(ln))
+        self.assertEqual({r for t, r in vram_ln if t.strip() in ("VRAM", "94%")}, {"blue"})
+        self.assertEqual({r for t, r in pwr_ln if t.strip() in ("PWR", "301/310W")}, {"mint"})
 
     def test_eight_dimms_keep_3_box_memory_band(self):
         s = build_state(n_dimms=8)

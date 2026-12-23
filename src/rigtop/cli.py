@@ -69,6 +69,7 @@ def palette(no_color=False, theme="dark"):
         "tpill_orange": curses.A_REVERSE | bold,
         "tpill_crit": curses.A_REVERSE | bold,
         "mint": 0,
+        "nvbar": 0,
         "blue": 0,
         "teal": 0,
         "aqua": 0,
@@ -111,6 +112,7 @@ def palette(no_color=False, theme="dark"):
                 "keycap": (24, 252, bold),
                 "mint": (29, bg, bold),
                 "mint_bold": (22, bg, bold),
+                "nvbar": (28, bg, 0),
                 "blue": (25, bg, 0),
                 "blue_bold": (20, bg, bold),
                 "teal": (30, bg, 0),
@@ -153,6 +155,7 @@ def palette(no_color=False, theme="dark"):
                 "keycap": (81, 235, bold),
                 "mint": (81, bg, bold),
                 "mint_bold": (117, bg, bold),
+                "nvbar": (81, bg, 0),
                 "blue": (75, bg, 0),
                 "blue_bold": (117, bg, bold),
                 "teal": (38, bg, 0),
@@ -194,6 +197,7 @@ def palette(no_color=False, theme="dark"):
                 "keycap": (87, 235, bold),
                 "mint": (79, bg, bold),
                 "mint_bold": (121, bg, bold),
+                "nvbar": (40, bg, 0),
                 "blue": (111, bg, 0),
                 "blue_bold": (153, bg, bold),
                 "teal": (37, bg, 0),
@@ -235,6 +239,7 @@ def palette(no_color=False, theme="dark"):
             "keycap": (curses.COLOR_CYAN, curses.COLOR_BLACK, bold),
             "mint": (curses.COLOR_GREEN, bg, bold),
             "mint_bold": (curses.COLOR_GREEN, bg, bold),
+            "nvbar": (curses.COLOR_GREEN, bg, 0),
             "blue": (curses.COLOR_BLUE, bg, 0),
             "blue_bold": (curses.COLOR_BLUE, bg, bold),
             "teal": (curses.COLOR_CYAN, bg, 0),
@@ -849,7 +854,7 @@ def main():
     parser.add_argument("--processes", action="store_true", help="start with the full process table open")
     parser.add_argument("--gpu-processes", action="store_true", help="start with the GPU process dock open")
     parser.add_argument("--layout", choices=LAYOUTS, help="initial GPU layout")
-    parser.add_argument("--theme", choices=THEMES, help="color theme (dark, transparent, light, cvd)")
+    parser.add_argument("--theme", choices=THEMES, help="color theme (dark, transparent, light, cvd, solid, nvtop)")
     parser.add_argument("--transparent", action="store_true", help="inherit terminal background instead of dark canvas")
     parser.add_argument("--ascii", action="store_true", help="use plain ASCII glyphs (no Braille/box Unicode)")
     parser.add_argument("--no-color", action="store_true", help="disable terminal colors (also honors NO_COLOR)")
