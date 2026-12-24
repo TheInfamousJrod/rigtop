@@ -1,3 +1,3 @@
 """RigTop: read-only Linux terminal monitor for multi-GPU rigs."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

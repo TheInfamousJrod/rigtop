@@ -411,6 +411,19 @@ def handle_key(state, key, sampler, h, w, config_override=None, update_fn=None):
     if v.help:
         if key in ("?", "\x1b", "q", " "):
             v.help = False
+        elif key == "$":
+            v.help = False
+            v.phantom_gpu = not v.phantom_gpu
+            if v.phantom_gpu:
+                v.show_gpus = True
+                v.processes = False
+                v.charts = False
+                v.gpu_list = False
+                v.gpu_scroll = 10**9
+                state.set_toast("Phantom GPU detected (? then $ or Esc to dismiss)")
+            else:
+                v.gpu_scroll = 0
+                state.set_toast("Phantom GPU dismissed")
         return True
 
     if key == "q":
@@ -433,6 +446,10 @@ def handle_key(state, key, sampler, h, w, config_override=None, update_fn=None):
         elif v.focus is not None:
             v.focus = None
             v.filter_focus = False
+        elif v.phantom_gpu:
+            v.phantom_gpu = False
+            v.gpu_scroll = 0
+            state.set_toast("Phantom GPU dismissed")
     elif key == " ":
         v.paused = not v.paused
         state.set_toast("Paused" if v.paused else "Resumed")

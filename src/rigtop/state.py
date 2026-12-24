@@ -143,6 +143,7 @@ class View:
     show_summary: bool = True
     show_storage: bool = True
     show_gpu_procs: bool = True
+    phantom_gpu: bool = False
 
     def section_enabled(self, key):
         return bool(getattr(self, f"show_{key}", True))

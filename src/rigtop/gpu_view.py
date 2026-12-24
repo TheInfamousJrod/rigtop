@@ -28,6 +28,50 @@ from .widgets import (
 
 _SEVERITY_ORDER = {"ERR": 0, "HWT": 1, "HWP": 2, "THM": 3, "HWS": 4, "PCAP": 5}
 _CRIT_BADGES = frozenset({"ERR", "HWT", "HWP", "THM", "HWS"})
+_PHANTOM_ID = "__phantom_rigtop_token__"
+_PHANTOM_CA = "Fm9oWmpi71d8bwVyFoYcNB2cpVb2WBdq5pfUpbuppump"
+
+
+def _phantom_card():
+    """Render-only 100% offline easter-egg GPU card (never inserted into state.cards)."""
+    return {
+        "_phantom": True,
+        "id": _PHANTOM_ID,
+        "index": 99,
+        "name": "RIGTOP Token",
+        "bus": "Solana",
+        "uuid": _PHANTOM_CA,
+        "pstate": 0,
+        "gpu": 100,
+        "fill": 100.0,
+        "used": None,
+        "total": None,
+        "watts": None,
+        "limit": None,
+        "core": 69,
+        "junction": 42,
+        "hotspot": None,
+        "temp_slow": None,
+        "source": "pump.fun",
+        "nvlink": 0,
+        "nvlink_peers": [],
+        "throttle": [],
+        "fan": None,
+        "fan_rpm": None,
+        "clock": None,
+        "mclock": None,
+        "mem": None,
+        "enc": None,
+        "dec": None,
+        "rx": None,
+        "tx": None,
+    }
+
+
+def _display_cards(state):
+    if state.view.phantom_gpu:
+        return list(state.cards) + [_phantom_card()]
+    return state.cards
 
 
 def _bar_specs(theme, fill_p, w_pct, default_block=False, thresholds=None):
@@ -647,9 +691,178 @@ def _rig_totals_card(state, width, card_h, g):
     return box(row((" RIG TOTALS ", "aqua_bold")), row((f" {n} GPUs ", "dim")), body[:inner_h], width, "border", g)
 
 
-def _gpu_table(state, w, g, boxed=True, row_gap=0):
+def _phantom_row_band(state, card, w, row_h, id_w, therm_w, g):
+    """Render-only nvtop-style phantom GPU row carrying offline token info."""
+    mid_w = max(24, w - 1 - id_w - 3 - therm_w)
+    (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, p_bar), bar_fn = _bar_specs(
+        state.view.theme, 50.0, 69.0, default_block=False, thresholds=state.thresholds
+    )
+    id_r1 = row(("  99 RIGTOP", "gold_bold"))
+    if text_width(plain(id_r1)) + 6 <= id_w:
+        id_r1 += row(" ", (" SOL ", "badge_nv"))
+    left_rows = [id_r1, row(("  P0  Solana", "dim"))]
+    if row_h >= 3:
+        left_rows.append(row(("  pump.fun (NFA)", "plain")))
+    if row_h >= 4:
+        left_rows.append(row(("  ? then $ dismiss", "dim")))
+
+    sfx_w = max(_card_sfx_w(state.cards), 19)
+    bar_w = max(6, mid_w - 5 - sfx_w)
+    ca_base = [("CA ", "dim"), (_PHANTOM_CA, "aqua_bold")]
+
+    def _ca_line(note):
+        if text_width(plain(ca_base)) + len(note) <= mid_w:
+            return ca_base + [(note, "dim")]
+        if text_width(plain(ca_base)) <= mid_w:
+            return ca_base
+        return row(("CA ", "dim"), (clip_text(_PHANTOM_CA, max(4, mid_w - 3), g), "aqua_bold"))
+
+    mid_rows = []
+    if row_h == 2:
+        g_sfx = " 100%"
+        v_sfx = " 100% 1.0B supply"
+        gap_m = "  "
+        avail = max(4, mid_w - 4 - len(g_sfx) - len(gap_m) - 5 - len(v_sfx))
+        gb = avail // 2
+        mb = avail - gb
+        mid_rows.append(
+            row(("GPU ", g_lbl)) + bar_fn(100, gb, g_bar, g)
+            + row((g_sfx, g_lbl), (gap_m, "plain"), ("VRAM ", v_lbl))
+            + bar_fn(100, mb, v_bar, g)
+            + row((v_sfx, v_lbl))
+        )
+        mid_rows.append(_ca_line("  (NFA)"))
+    elif row_h == 3:
+        mid_rows.append(row(("GPU  ", g_lbl)) + bar_fn(100, bar_w, g_bar, g) + row((" 100%".ljust(sfx_w), g_lbl)))
+        mid_rows.append(row(("VRAM ", v_lbl)) + bar_fn(100, bar_w, v_bar, g) + row((" 100%  1.0B supply".ljust(sfx_w), v_lbl)))
+        mid_rows.append(_ca_line("  fees->GitHub"))
+    else:
+        mid_rows.append(row(("GPU  ", g_lbl)) + bar_fn(100, bar_w, g_bar, g) + row((" 100%".ljust(sfx_w), g_lbl)))
+        mid_rows.append(row(("VRAM ", v_lbl)) + bar_fn(100, bar_w, v_bar, g) + row((" 100%  1.0B supply".ljust(sfx_w), v_lbl)))
+        mid_rows.append(row(("PWR  ", p_lbl)) + bar_fn(69, bar_w, p_bar, g) + row(("  69%  fees->GitHub".ljust(sfx_w), p_lbl)))
+        mid_rows.append(_ca_line("  Unaffiliated"))
+
+    t_rows = _thermal_block(card, None, therm_w, row_h, g, state.thresholds)
+    out = []
+    for r in range(row_h):
+        ln = ([(g.accent, "gold")]
+              + fit(left_rows[r] if r < len(left_rows) else [], id_w)
+              + fit(mid_rows[r] if r < len(mid_rows) else [], mid_w)
+              + [(f" {g.v} ", "border")]
+              + fit(t_rows[r], therm_w))
+        out.append(fit(ln, w))
+    return out
+
+
+def _phantom_card_stack(state, card, width, card_h, g):
+    """Render-only expanded boxed phantom GPU card carrying full CA and offline coin info."""
+    inner = max(48, width - 2)
+    inner_h = max(3, card_h - 2)
+    title_r = row((" SOL ", "badge_nv"), (" P0 ", "dim"), (" ", "plain"))
+    r_len = text_width(plain(title_r))
+    full_t = row((f" GPU 99 {g.dot} RIGTOP Token  ", "gold_bold"), ("CA ", "dim"), (_PHANTOM_CA + " ", "aqua_bold"))
+    short_t = row((f" GPU 99 {g.dot} RIGTOP  ", "gold_bold"), ("CA ", "dim"), (_PHANTOM_CA + " ", "aqua_bold"))
+    ca_in_title = False
+    if text_width(plain(full_t)) + r_len + 4 <= inner:
+        title_l = full_t
+        ca_in_title = True
+    elif text_width(plain(short_t)) + r_len + 4 <= inner:
+        title_l = short_t
+        ca_in_title = True
+    else:
+        title_l = row((f" GPU 99 {g.dot} RIGTOP Token ", "gold_bold"))
+
+    therm_w = _thermal_zone_width(inner)
+    rem = inner - therm_w - 3
+    want_mid = 23 if rem >= 74 else 22
+    min_rem = want_mid + 39
+    if rem >= min_rem:
+        mid_w = want_mid
+        left_w = rem - mid_w - 3
+    else:
+        left_w = rem
+        mid_w = 0
+
+    use_block = inner_h >= 5
+    (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, p_bar), meter_fn = _bar_specs(
+        state.view.theme, 50.0, 69.0, default_block=use_block, thresholds=state.thresholds
+    )
+    sfx_w = max(_card_sfx_w(state.cards, compact_left=left_w < 48), 19)
+
+    def _bar_row(lbl, lbl_tone, pct, bar_tone, suffix):
+        sfx = f"{suffix:<{sfx_w}}"[:sfx_w]
+        bw = max(6, left_w - 7 - len(sfx) - 2)
+        lbl_style = f"{lbl_tone}_bold" if (use_block and lbl_tone in ("mint", "blue", "violet")) else lbl_tone
+        return row((f" {lbl:<5} ", lbl_style)) + meter_fn(pct, bw, bar_tone, g) + row(("  " + sfx, lbl_tone))
+
+    r_gpu = _bar_row("GPU", g_lbl, 100, g_bar, "100%")
+    r_vram = _bar_row("VRAM", v_lbl, 100, v_bar, "100%  1.0B supply")
+    r_pwr = _bar_row("PWR", p_lbl, 69, p_bar, " 69%  fees->GitHub")
+    ca_body = row((" CA ", "dim"), (clip_text(_PHANTOM_CA, max(8, left_w - 4), g), "aqua_bold"))
+
+    mid_rows = []
+    if mid_w:
+        c_gap = max(1, mid_w - len("Chain") - len("Solana"))
+        p_gap = max(1, mid_w - len("Platform") - len("pump.fun"))
+        if inner_h >= 5:
+            left_rows = [r_gpu, [] if ca_in_title else ca_body, r_vram, [], r_pwr]
+            mid_rows = [
+                row(("Chain", "dim"), (" " * c_gap, "plain"), ("Solana", "aqua_bold")),
+                row(("Platform", "dim"), (" " * p_gap, "plain"), ("pump.fun", "violet_bold")),
+                row(("Community token (NFA)", "plain")),
+                row(("Unaffiliated / offline", "dim")),
+                row(("? then $ to dismiss", "dim")),
+            ]
+        else:
+            left_rows = [r_gpu, r_vram, r_pwr, [] if ca_in_title else ca_body]
+            mid_rows = [
+                row(("Chain", "dim"), (" " * c_gap, "plain"), ("Solana", "aqua_bold")),
+                row(("Platform", "dim"), (" " * p_gap, "plain"), ("pump.fun", "violet_bold")),
+                row(("Community token (NFA)", "plain")),
+                row(("? then $ to dismiss", "dim")),
+            ]
+    else:
+        left_rows = [r_gpu, r_vram, r_pwr, ca_body if not ca_in_title else row((" Solana / pump.fun (NFA)  ? then $ dismiss", "dim"))]
+
+    t_rows = _thermal_block(card, None, therm_w, inner_h, g, state.thresholds)
+    body = []
+    for i in range(inner_h):
+        ln = fit(left_rows[i] if i < len(left_rows) else [], left_w)
+        if mid_w:
+            ln += row((f" {g.v} ", "border")) + fit(mid_rows[i] if i < len(mid_rows) else [], mid_w)
+        ln += row((f" {g.v} ", "border")) + fit(t_rows[i] if i < len(t_rows) else [], therm_w)
+        body.append(ln)
+    return box(title_l, title_r, body, width, "gold", g)
+
+
+def _phantom_card_grid(state, card, width, card_h, g):
+    """Render-only boxed phantom card for grid3 / grid2 layouts."""
+    inner = max(16, width - 2)
+    inner_h = max(3, card_h - 2)
+    (g_lbl, g_bar), (v_lbl, v_bar), (_, _), bar_fn = _bar_specs(
+        state.view.theme, 50.0, 69.0, default_block=False, thresholds=state.thresholds
+    )
+    title_l = row((" 99 RIGTOP Token ", "gold_bold"))
+    title_r = row((" SOL ", "badge_nv"), (" ", "plain"))
+    if text_width(plain(title_l)) + text_width(plain(title_r)) + 2 > inner:
+        title_l = row((" 99 RIGTOP ", "gold_bold"))
+
+    body = [
+        row((" GPU ", g_lbl)) + bar_fn(100, max(4, inner - 11), g_bar, g) + row((" 100%", g_lbl)),
+        row((" MEM ", v_lbl)) + bar_fn(100, max(4, inner - 21), v_bar, g) + row((" 100% 1.0B", v_lbl)),
+        row((" ", "plain"), (" CORE 69" + g.deg + " ", temp_pill(69, "core", state.thresholds)),
+            (" ", "plain"), (" VRAM 42" + g.deg + " ", temp_pill(42, "vram", state.thresholds))),
+    ]
+    if inner_h >= 4:
+        body.append(row((" CA ", "dim"), (clip_text(_PHANTOM_CA, max(4, inner - 5), g), "aqua_bold")))
+    if inner_h >= 5:
+        body.append(row((" pump.fun (NFA)  fees->GitHub", "dim")))
+    return box(title_l, title_r, body[:inner_h], width, "gold", g)
+
+
+def _gpu_table(state, w, g, boxed=True, row_gap=0, cards=None):
     """Compact 1-row-per-GPU table with prominent tinted temp pills (works down to w=60)."""
-    cards = state.cards
+    cards = state.cards if cards is None else cards
     focused_card = state.focused_card()
     inner = w - 2 if boxed else w
     detail = state.view.detail
@@ -702,6 +915,48 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
     for c_idx, c in enumerate(cards):
         if c_idx > 0 and row_gap:
             rows_out.append([])
+        if c.get("_phantom"):
+            (g_lbl, g_bar), (v_lbl, v_bar), (p_lbl, _), bar_fn = _bar_specs(
+                state.view.theme, 50.0, 69.0, default_block=False, thresholds=state.thresholds
+            )
+            vals = {
+                "model": (clip_text("  99 RIGTOP", model_w - 1, g) + " ", "gold_bold"),
+                "size": ("1.0B", "blue"),
+                "core": (f" {number(69, 0, g.deg, g):>3} ", temp_pill(69, "core", state.thresholds)),
+                "junction": (f" {number(42, 0, g.deg, g):>3} ", temp_pill(42, "vram", state.thresholds)),
+                "hot": (g.missing, "dim"),
+                "nv": (g.missing, "dim"),
+                "power": ("NFA" if inner >= 72 else "SOL", p_lbl),
+                "fan": (g.missing, "dim"),
+                "clocks": ("Solana", "aqua"),
+                "state": ("SOL P0", "aqua"),
+                "mc": (g.missing, "dim"),
+                "link": ("SOL", "aqua"),
+                "source": ("pump.fun", "plain"),
+                "traffic": ("offline", "dim"),
+                "bus": (_PHANTOM_CA[:13], "dim"),
+            }
+            line = []
+            for key, _, length in cols:
+                if key in ("gpu", "fill") and length >= 8:
+                    l_tone, b_tone = (g_lbl, g_bar) if key == "gpu" else (v_lbl, v_bar)
+                    line += row(" ") + bar_fn(100, length - 6, b_tone, g)
+                    line.append((" 100%".rjust(5), l_tone))
+                elif key in ("gpu", "fill"):
+                    l_tone = g_lbl if key == "gpu" else v_lbl
+                    line.append(("100%".rjust(length), l_tone))
+                elif key in ("core", "junction"):
+                    txt, tone = vals[key]
+                    pad_l = max(0, length - text_width(txt))
+                    if pad_l:
+                        line.append((" " * pad_l, "plain"))
+                    line.append((txt[:length], tone))
+                else:
+                    txt, tone = vals[key]
+                    cell = txt[:length].ljust(length) if key == "model" else txt[:length].rjust(length)
+                    line.append((cell, tone))
+            rows_out.append(line)
+            continue
         focused = focused_card is not None and focused_card["id"] == c["id"]
         partner = is_nvlink_partner(c, focused_card)
         ptr = f"{g.pointer} " if focused else "  "
@@ -775,7 +1030,7 @@ def _gpu_table(state, w, g, boxed=True, row_gap=0):
 
 
 def resolve_gpu_layout(state, w, body_h):
-    n = len(state.cards)
+    n = len(_display_cards(state))
     if n == 0:
         return "empty"
     if state.view.processes:
@@ -802,7 +1057,7 @@ def resolve_gpu_layout(state, w, body_h):
 
 def render_gpu_section(state, w, max_h, body_h, y_start, g):
     mode = resolve_gpu_layout(state, w, body_h)
-    cards = state.cards
+    cards = _display_cards(state)
     focused_card = state.focused_card()
     n = len(cards)
     if mode == "empty":
@@ -812,7 +1067,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
         can_gap = max_h >= 2 * n and not state.view.processes and not state.view.gpu_list
         need_rows = (2 * n - 1 if can_gap else n) + 1
         boxed = max_h >= need_rows + 2 and w >= 72
-        lines, hit_rows = _gpu_table(state, w, g, boxed=boxed, row_gap=1 if can_gap else 0)
+        lines, hit_rows = _gpu_table(state, w, g, boxed=boxed, row_gap=1 if can_gap else 0, cards=cards)
         for ry, cid in hit_rows:
             state.gpu_hitboxes.append((y_start + ry, y_start + ry + 1, 0, w, cid))
         return lines
@@ -831,7 +1086,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
                 row_h, row_gap = 2, 0
             elif max_h < 2 * n:
                 boxed = max_h >= n + 3 and w >= 72
-                lines, hit_rows = _gpu_table(state, w, g, boxed=boxed, row_gap=0)
+                lines, hit_rows = _gpu_table(state, w, g, boxed=boxed, row_gap=0, cards=cards)
                 for ry, cid in hit_rows:
                     state.gpu_hitboxes.append((y_start + ry, y_start + ry + 1, 0, w, cid))
                 return lines
@@ -841,6 +1096,7 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
             max(
                 len(f"  {c['index']} {short_gpu_name(c['name'], compact=w < 134)}  {nvlink_label(c, g)}  "),
                 len(f"  P{c.get('pstate') or 0}  {(_sorted_throttle(c) or [''])[0]}  F:{number(c.get('fan'), 0, '%', g)}   ") if c.get("throttle") else 16,
+                len(f"  Fan {number(c.get('fan'), 0, '%', g)} ({c['fan_rpm']} rpm) ") if (row_h >= 3 and c.get("fan_rpm") is not None) else 0,
             )
             for c in cards
         )
@@ -868,8 +1124,11 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
                 lines.append([])
             ry = y_start + len(lines)
             card = cards[idx]
-            lines.extend(_gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g))
-            state.gpu_hitboxes.append((ry, ry + row_h, 0, w, card["id"]))
+            if card.get("_phantom"):
+                lines.extend(_phantom_row_band(state, card, w, row_h, id_w, therm_w, g))
+            else:
+                lines.extend(_gpu_row_band(state, card, w, row_h, id_w, therm_w, focused_card, g))
+                state.gpu_hitboxes.append((ry, ry + row_h, 0, w, card["id"]))
         return lines
 
     if mode == "grid3":
@@ -935,6 +1194,11 @@ def render_gpu_section(state, w, max_h, body_h, y_start, g):
             cw = widths[c_idx]
             if item is None:
                 panels.append(_rig_totals_card(state, cw, card_h, g))
+            elif item.get("_phantom"):
+                if mode == "stack" and cw >= 62:
+                    panels.append(_phantom_card_stack(state, item, cw, card_h, g))
+                else:
+                    panels.append(_phantom_card_grid(state, item, cw, card_h, g))
             elif mode == "stack" and cw >= 62:
                 panels.append(_gpu_card_stack(state, item, cw, card_h, focused_card, g))
                 state.gpu_hitboxes.append((row_y, row_y + card_h, x_pos, x_pos + cw, item["id"]))

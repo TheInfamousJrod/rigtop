@@ -674,8 +674,8 @@ class TestLayoutAndState(unittest.TestCase):
         s = build_state()
         dummy_sampler = SimpleNamespace(trigger=lambda: None)
         cases = [
-            (("update", "1.2.0", "https://example.invalid/rel", ""), "Update v1.2.0 avail"),
-            (("current", "1.2.0", "https://example.invalid/rel", ""), "Up to date (v1.2.0)"),
+            (("update", "1.2.1", "https://example.invalid/rel", ""), "Update v1.2.1 avail"),
+            (("current", "1.2.1", "https://example.invalid/rel", ""), "Up to date (v1.2.1)"),
             (("error", "", "https://example.invalid/rel", "offline"), "Update check failed"),
         ]
         for ret, expect_substr in cases:
@@ -705,7 +705,7 @@ class TestLayoutAndState(unittest.TestCase):
                 self.assertIn("t theme:dark", line)
             else:
                 self.assertIn("t theme", line)
-        for width, msg in ((108, "Up to date (v1.2.0)"), (115, "Theme: Light")):
+        for width, msg in ((108, "Up to date (v1.2.1)"), (115, "Theme: Light")):
             s.set_toast(msg)
             line = w.plain(layout.render_footer(s, width, w.UNICODE))
             self.assertEqual(w.text_width(line), width)
@@ -728,7 +728,7 @@ class TestLayoutAndState(unittest.TestCase):
         payload = cli._snapshot_payload(s)
         dumped = json.dumps(payload)
         self.assertNotIn("GPU-00000000-abcd", dumped)
-        self.assertEqual(payload["version"], "1.2.0")
+        self.assertEqual(payload["version"], "1.2.1")
         self.assertEqual(len(payload["gpus"]), 9)
 
     def test_err_drp_burst_threshold_and_peer_dock_hint(self):
@@ -937,6 +937,122 @@ class TestDrmMultiVendor(unittest.TestCase):
                 cards = collector.sample()
             self.assertTrue(cards[0]["incomplete"])
             self.assertIsNone(cards[0]["gpu"])
+
+    def test_phantom_gpu_easter_egg_offline_and_isolated(self):
+        ca = "Fm9oWmpi71d8bwVyFoYcNB2cpVb2WBdq5pfUpbuppump"
+        sampler = SimpleNamespace(trigger=lambda: None)
+        s = st.State(hostname="test-node")
+        h = make_host()
+        cards = make_cards(4)
+        for c in cards:
+            c["fan"] = 58
+            c["fan_rpm"] = 1790
+        s.update(h, cards)
+        orig_cards_len = len(s.cards)
+
+        # Default UI, help modal, JSON export, and saved TOML never expose CA or phantom toggle.
+        self.assertFalse(s.view.phantom_gpu)
+        for wc, hc in ((115, 40), (108, 105)):
+            txt = "\n".join(w.plain(ln) for ln in layout.render(s, wc, hc))
+            self.assertNotIn(ca, txt)
+            self.assertNotIn("phantom_gpu", txt)
+        help_txt = "\n".join(w.plain(ln) for ln in layout.render_help_modal(100, w.UNICODE))
+        self.assertNotIn(ca, help_txt)
+        self.assertNotIn("$", help_txt)
+        payload = json.dumps(cli._snapshot_payload(s))
+        self.assertNotIn(ca, payload)
+        self.assertNotIn("phantom", payload.lower())
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            st.save_config(s.view, override=str(cfg))
+            self.assertNotIn("phantom", cfg.read_text(encoding="utf-8").lower())
+
+        base_banner = w.plain(layout.render_banner(s, 115, w.UNICODE))
+        base_summary = "\n".join(w.plain(ln) for ln in layout.render_summary_box_2col(s, 45, w.UNICODE))
+
+        # Secret trigger: '?' opens help, '$' toggles phantom GPU and closes help.
+        cli.handle_key(s, "?", sampler, 40, 115)
+        self.assertTrue(s.view.help)
+        cli.handle_key(s, "$", sampler, 40, 115)
+        self.assertFalse(s.view.help)
+        self.assertTrue(s.view.phantom_gpu)
+        self.assertIn("Phantom GPU", s.active_toast())
+        self.assertEqual(len(s.cards), orig_cards_len)
+        self.assertNotIn(ca, json.dumps(cli._snapshot_payload(s)))
+
+        # Banner and summary telemetry remain 100% identical (phantom excluded from real stats).
+        self.assertEqual(w.plain(layout.render_banner(s, 115, w.UNICODE)), base_banner)
+        self.assertEqual(
+            "\n".join(w.plain(ln) for ln in layout.render_summary_box_2col(s, 45, w.UNICODE)),
+            base_summary,
+        )
+
+        # Renders full 44-char CA uncut across themes and both primary layouts without hitboxes.
+        for theme in ("dark", "solid", "nvtop"):
+            s.view.theme = theme
+            for wc, hc, lay in ((108, 105, "stack"), (115, 40, "auto")):
+                s.view.layout = lay
+                s.view.gpu_scroll = 10**9
+                frame = layout.render(s, wc, hc)
+                self.assertEqual(len(frame), hc)
+                for ln in frame:
+                    self.assertEqual(display_width(w.plain(ln)), wc)
+                txt = "\n".join(w.plain(ln) for ln in frame)
+                self.assertIn(ca, txt, f"CA missing or clipped in {theme} {wc}x{hc} {lay}")
+                self.assertIn("RIGTOP", txt)
+                self.assertFalse(any(cid == gpu_view._PHANTOM_ID for *_, cid in s.gpu_hitboxes))
+
+        # Exact width holds across narrow viewports, grid modes, and ASCII glyphs.
+        s.view.theme = "dark"
+        for lay in ("auto", "table", "grid2", "grid3"):
+            s.view.layout = lay
+            for wc, hc, gl in ((60, 20, w.UNICODE), (80, 24, w.ASCII), (150, 52, w.UNICODE)):
+                frame = layout.render(s, wc, hc, glyphs=gl)
+                self.assertEqual(len(frame), hc)
+                for ln in frame:
+                    self.assertEqual(display_width(w.plain(ln)), wc)
+
+        # Works cleanly on a 0-GPU host too.
+        s0 = st.State(hostname="cpu-only")
+        s0.update(h, [])
+        s0.view.phantom_gpu = True
+        frame0 = layout.render(s0, 108, 40)
+        self.assertEqual(len(frame0), 40)
+        self.assertIn(ca, "\n".join(w.plain(ln) for ln in frame0))
+        self.assertEqual(len(s0.cards), 0)
+
+        # Dismiss via '?' then '$' again.
+        s.view.layout = "auto"
+        cli.handle_key(s, "?", sampler, 40, 115)
+        cli.handle_key(s, "$", sampler, 40, 115)
+        self.assertFalse(s.view.phantom_gpu)
+        self.assertNotIn(ca, "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40)))
+
+        # Dismiss via Esc unwind.
+        cli.handle_key(s, "?", sampler, 40, 115)
+        cli.handle_key(s, "$", sampler, 40, 115)
+        self.assertTrue(s.view.phantom_gpu)
+        cli.handle_key(s, "\x1b", sampler, 40, 115)
+        self.assertFalse(s.view.phantom_gpu)
+        self.assertNotIn(ca, "\n".join(w.plain(ln) for ln in layout.render(s, 115, 40)))
+
+    def test_rpm_pwr_padding_gap_in_rows_mode(self):
+        s = st.State(hostname="fan-node")
+        h = make_host()
+        cards = make_cards(4)
+        for i, c in enumerate(cards):
+            c["fan"] = 58 if i == 0 else 95
+            c["fan_rpm"] = 1790 if i == 0 else 2880
+        s.update(h, cards)
+        s.view.show_cpu = False
+        s.view.show_summary = False
+        s.view.show_storage = False
+        s.view.show_gpu_procs = False
+        for wc, hc in ((115, 40), (122, 29)):
+            frame = layout.render(s, wc, hc)
+            txt = "\n".join(w.plain(ln) for ln in frame)
+            self.assertNotIn("rpm)PWR", txt, f"rpm) touches PWR at {wc}x{hc}")
+            self.assertIn("rpm) ", txt, f"missing space after rpm) at {wc}x{hc}")
 
 
 if __name__ == "__main__":

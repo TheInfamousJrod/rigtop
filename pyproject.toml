@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rigtop"
-version = "1.2.0"
+version = "1.2.1"
 description = "Single-screen, read-only Linux terminal monitor for multi-GPU rigs (NVIDIA, AMD, Intel)."
 readme = "README.md"
 license = { file = "LICENSE" }
