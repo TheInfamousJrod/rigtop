@@ -35,7 +35,7 @@ sudo apt update && sudo apt install rigtop
 ```
 
 - **GPG key fingerprint:** `D274F26361514998E906A7CD56889BF96F0C7426`
-- Future releases update automatically whenever you run `sudo apt update && sudo apt upgrade`.
+- Update RigTop cleanly (without touching system kernels or custom GPU drivers) via `sudo apt update && sudo apt install --only-upgrade rigtop`.
 - **Uninstall:** `sudo apt remove rigtop && sudo rm -f /etc/apt/sources.list.d/rigtop.list /usr/share/keyrings/rigtop.gpg`
 
 ### Universal Python (`uvx` / `pipx` / `pip`)
@@ -215,7 +215,7 @@ Press `?` inside RigTop for the full keybinding modal.
 - **`[unavailable]` GPU processes inside Docker:** NVML returns host-namespace PIDs. Run the container with `--pid=host`.
 - **Non-root `incomplete` warning on AMD/Intel:** Linux restricts `/proc/<pid>/fdinfo/*` to the process owner (`0400`). Run as the workload owner or root to inspect cross-user DRM per-process stats.
 - **Light terminal colors:** Pass `--theme light`, or `--transparent` to inherit your terminal background.
-- **Updates:** RigTop never phones home on startup. Use `sudo apt update && sudo apt upgrade` (APT installs), press `u` inside the TUI, or run `rigtop --check-update` manually when you want to check GitHub Releases.
+- **Updates:** RigTop never phones home on startup. Use `sudo apt update && sudo apt install --only-upgrade rigtop` (APT installs, safe on custom-kernel rigs), press `u` inside the TUI, or run `rigtop --check-update` manually when you want to check GitHub Releases.
 
 ---
 

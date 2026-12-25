@@ -888,7 +888,7 @@ def render_process_table(state, w, height, g):
     return box(tl, tr, body, w, "border", g)
 
 
-def render_help_modal(w, g, version="1.2.1"):
+def render_help_modal(w, g, version="1.2.2"):
     mw = min(w - 4, 78)
     inner = mw - 2
     entries = [
@@ -1068,7 +1068,7 @@ def render_footer(state, w, g):
     return fit(spans, max(0, w - pin_w), "keys") + pin_spans
 
 
-def render(state, w, h, glyphs=UNICODE, once=False, version="1.2.1"):
+def render(state, w, h, glyphs=UNICODE, once=False, version="1.2.2"):
     """Render full terminal frame of exactly h lines, each of exact display width w."""
     g = glyphs
     state.gpu_hitboxes = []

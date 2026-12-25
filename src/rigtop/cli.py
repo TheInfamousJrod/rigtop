@@ -816,7 +816,7 @@ def _start_interactive_update_check(state, query_fn=None):
         try:
             status, latest, _, _ = fn()
             if status == "update":
-                state.set_toast(f"Update v{latest} avail (apt upgrade)", duration=6.0)
+                state.set_toast(f"Update v{latest} avail (apt install --only-upgrade)", duration=6.0)
             elif status == "current":
                 state.set_toast(f"Up to date (v{__version__})", duration=4.0)
             else:
@@ -838,7 +838,7 @@ def _check_update():
         return 1
     if status == "update":
         print(f"Update available: v{__version__} -> v{latest}")
-        print("Ubuntu/Debian APT: sudo apt update && sudo apt upgrade rigtop")
+        print("Ubuntu/Debian APT: sudo apt update && sudo apt install --only-upgrade rigtop")
         print(f"Release page: {url}")
     else:
         print(f"rigtop v{__version__} is up to date (latest: v{latest}).")

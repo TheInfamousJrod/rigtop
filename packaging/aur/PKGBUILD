@@ -1,6 +1,6 @@
 # Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
 pkgname=rigtop
-pkgver=1.2.1
+pkgver=1.2.2
 pkgrel=1
 pkgdesc="Single-screen, read-only Linux terminal monitor for multi-GPU rigs (NVIDIA, AMD, Intel)"
 arch=('any')

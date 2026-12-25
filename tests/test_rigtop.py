@@ -674,8 +674,8 @@ class TestLayoutAndState(unittest.TestCase):
         s = build_state()
         dummy_sampler = SimpleNamespace(trigger=lambda: None)
         cases = [
-            (("update", "1.2.1", "https://example.invalid/rel", ""), "Update v1.2.1 avail"),
-            (("current", "1.2.1", "https://example.invalid/rel", ""), "Up to date (v1.2.1)"),
+            (("update", "1.2.2", "https://example.invalid/rel", ""), "Update v1.2.2 avail (apt install --only-upgrade)"),
+            (("current", "1.2.2", "https://example.invalid/rel", ""), "Up to date (v1.2.2)"),
             (("error", "", "https://example.invalid/rel", "offline"), "Update check failed"),
         ]
         for ret, expect_substr in cases:
@@ -705,7 +705,7 @@ class TestLayoutAndState(unittest.TestCase):
                 self.assertIn("t theme:dark", line)
             else:
                 self.assertIn("t theme", line)
-        for width, msg in ((108, "Up to date (v1.2.1)"), (115, "Theme: Light")):
+        for width, msg in ((108, "Up to date (v1.2.2)"), (115, "Theme: Light")):
             s.set_toast(msg)
             line = w.plain(layout.render_footer(s, width, w.UNICODE))
             self.assertEqual(w.text_width(line), width)
@@ -728,7 +728,7 @@ class TestLayoutAndState(unittest.TestCase):
         payload = cli._snapshot_payload(s)
         dumped = json.dumps(payload)
         self.assertNotIn("GPU-00000000-abcd", dumped)
-        self.assertEqual(payload["version"], "1.2.1")
+        self.assertEqual(payload["version"], "1.2.2")
         self.assertEqual(len(payload["gpus"]), 9)
 
     def test_err_drp_burst_threshold_and_peer_dock_hint(self):
