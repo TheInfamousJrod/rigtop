@@ -12,7 +12,7 @@
 </head>
 <body>
   <h1>RigTop APT Repository</h1>
-  <p>Install RigTop on Ubuntu or Debian and receive automatic updates via <code>sudo apt update &amp;&amp; sudo apt upgrade</code>:</p>
+  <p>Install RigTop on Ubuntu or Debian and update cleanly without touching system kernels via <code>sudo apt update &amp;&amp; sudo apt install --only-upgrade rigtop</code>:</p>
   <pre><code>curl -fsSL https://theinfamousjrod.github.io/rigtop/rigtop.gpg | sudo tee /usr/share/keyrings/rigtop.gpg &gt;/dev/null
 echo "deb [signed-by=/usr/share/keyrings/rigtop.gpg] https://theinfamousjrod.github.io/rigtop stable main" | sudo tee /etc/apt/sources.list.d/rigtop.list &gt;/dev/null
 sudo apt update &amp;&amp; sudo apt install rigtop</code></pre>
